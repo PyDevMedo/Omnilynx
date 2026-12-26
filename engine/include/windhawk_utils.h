@@ -3,6 +3,8 @@
 #include <commctrl.h>
 #include <initializer_list>
 #include <mutex>
+#include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -64,7 +66,7 @@ inline bool Wh_SetFunctionHookT(T targetFunction, T hookFunction, T* originalFun
 }
 
 struct SYMBOL_HOOK {
-    std::vector<PCWSTR> symbols;
+    std::vector<std::wstring> symbols;
     void** pOriginalFunction = nullptr;
     void* hookFunction = nullptr;
     bool optional = false;
@@ -72,25 +74,31 @@ struct SYMBOL_HOOK {
     SYMBOL_HOOK() = default;
 
     template <typename OrigT>
-    SYMBOL_HOOK(std::initializer_list<PCWSTR> syms, OrigT* pOrig, bool opt = false)
-        : symbols(syms),
-          pOriginalFunction(reinterpret_cast<void**>(pOrig)),
+    SYMBOL_HOOK(std::initializer_list<std::wstring_view> syms, OrigT* pOrig, bool opt = false)
+        : pOriginalFunction(reinterpret_cast<void**>(pOrig)),
           hookFunction(nullptr),
-          optional(opt) {}
+          optional(opt) {
+        symbols.reserve(syms.size());
+        for (auto sv : syms) symbols.emplace_back(sv);
+    }
 
     template <typename OrigT, typename HookT>
-    SYMBOL_HOOK(std::initializer_list<PCWSTR> syms, OrigT* pOrig, HookT hook, bool opt = false)
-        : symbols(syms),
-          pOriginalFunction(reinterpret_cast<void**>(pOrig)),
+    SYMBOL_HOOK(std::initializer_list<std::wstring_view> syms, OrigT* pOrig, HookT hook, bool opt = false)
+        : pOriginalFunction(reinterpret_cast<void**>(pOrig)),
           hookFunction(reinterpret_cast<void*>(hook)),
-          optional(opt) {}
+          optional(opt) {
+        symbols.reserve(syms.size());
+        for (auto sv : syms) symbols.emplace_back(sv);
+    }
 
     template <typename OrigT>
-    SYMBOL_HOOK(std::initializer_list<PCWSTR> syms, OrigT* pOrig, std::nullptr_t, bool opt = false)
-        : symbols(syms),
-          pOriginalFunction(reinterpret_cast<void**>(pOrig)),
+    SYMBOL_HOOK(std::initializer_list<std::wstring_view> syms, OrigT* pOrig, std::nullptr_t, bool opt = false)
+        : pOriginalFunction(reinterpret_cast<void**>(pOrig)),
           hookFunction(nullptr),
-          optional(opt) {}
+          optional(opt) {
+        symbols.reserve(syms.size());
+        for (auto sv : syms) symbols.emplace_back(sv);
+    }
 };
 
 inline bool HookSymbols(
@@ -99,13 +107,18 @@ inline bool HookSymbols(
     size_t symbolHooksCount,
     const WH_HOOK_SYMBOLS_OPTIONS* options = nullptr)
 {
+    std::vector<std::vector<const wchar_t*>> symPtrs(symbolHooksCount);
     std::vector<WH_SYMBOL_HOOK> rawHooks;
     rawHooks.reserve(symbolHooksCount);
     for (size_t i = 0; i < symbolHooksCount; ++i) {
         const auto& h = symbolHooks[i];
+        symPtrs[i].reserve(h.symbols.size());
+        for (const auto& s : h.symbols) {
+            symPtrs[i].push_back(s.c_str());
+        }
         WH_SYMBOL_HOOK rh{};
-        rh.symbols = h.symbols.data();
-        rh.symbolsCount = h.symbols.size();
+        rh.symbols = symPtrs[i].data();
+        rh.symbolsCount = symPtrs[i].size();
         rh.pOriginalFunction = h.pOriginalFunction;
         rh.hookFunction = h.hookFunction;
         rh.optional = h.optional;
@@ -126,6 +139,7 @@ namespace detail {
 struct SubclassEntry {
     HWND hWnd;
     SUBCLASSPROC proc;
+    UINT_PTR subId;
 };
 
 inline std::mutex& SubclassMutex() {
@@ -200,7 +214,8 @@ inline bool SetWindowSubclassFromAnyThread(HWND hWnd, WH_SUBCLASSPROC pfnSubclas
         // Pass subId via refData? No, store subId in CrossThreadSubclassReq? Let's just use SetWindowSubclass with subId = 0 if SUBCLASSPROC, or store subId.
         HHOOK hHook = SetWindowsHookExW(WH_CALLWNDPROC, detail::SubclassCallWndProc, nullptr, tid);
         if (hHook) {
-            SendMessageW(hWnd, detail::GetSubclassMsg(), static_cast<WPARAM>(subId), 0);
+            DWORD_PTR res = 0;
+            SendMessageTimeoutW(hWnd, detail::GetSubclassMsg(), static_cast<WPARAM>(subId), 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 2000, &res);
             UnhookWindowsHookEx(hHook);
             ok = req.done ? req.ok : FALSE;
         }
@@ -209,7 +224,7 @@ inline bool SetWindowSubclassFromAnyThread(HWND hWnd, WH_SUBCLASSPROC pfnSubclas
 
     if (ok) {
         std::lock_guard<std::mutex> lock(detail::SubclassMutex());
-        detail::SubclassList().push_back({ hWnd, WhSubclassThunkProc });
+        detail::SubclassList().push_back({ hWnd, WhSubclassThunkProc, subId });
     }
     return ok != FALSE;
 }
@@ -228,7 +243,8 @@ inline bool SetWindowSubclassFromAnyThread(HWND hWnd, SUBCLASSPROC pfnSubclass, 
         detail::ActiveReq() = &req;
         HHOOK hHook = SetWindowsHookExW(WH_CALLWNDPROC, detail::SubclassCallWndProc, nullptr, tid);
         if (hHook) {
-            SendMessageW(hWnd, detail::GetSubclassMsg(), 0, 0);
+            DWORD_PTR res = 0;
+            SendMessageTimeoutW(hWnd, detail::GetSubclassMsg(), 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 2000, &res);
             UnhookWindowsHookEx(hHook);
             ok = req.done ? req.ok : FALSE;
         }
@@ -237,7 +253,7 @@ inline bool SetWindowSubclassFromAnyThread(HWND hWnd, SUBCLASSPROC pfnSubclass, 
 
     if (ok) {
         std::lock_guard<std::mutex> lock(detail::SubclassMutex());
-        detail::SubclassList().push_back({ hWnd, pfnSubclass });
+        detail::SubclassList().push_back({ hWnd, pfnSubclass, 0 });
     }
     return ok != FALSE;
 }
@@ -297,7 +313,11 @@ inline void RemoveAllWindowSubclasses() {
     }
     for (const auto& e : copy) {
         if (IsWindow(e.hWnd)) {
-            RemoveWindowSubclassFromAnyThread(e.hWnd, e.proc);
+            if (e.proc == WhSubclassThunkProc && e.subId != 0) {
+                RemoveWindowSubclassFromAnyThread(e.hWnd, reinterpret_cast<WH_SUBCLASSPROC>(e.subId));
+            } else {
+                RemoveWindowSubclassFromAnyThread(e.hWnd, e.proc);
+            }
         }
     }
 }

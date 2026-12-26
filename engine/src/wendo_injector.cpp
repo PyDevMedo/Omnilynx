@@ -1,7 +1,9 @@
+#define OMNILYNX_OUT_OF_PROC_SYMBOLS
 #include "omnilynx_raii.hpp"
 #include "omnilynx_hwprofile.hpp"
 #include "omnilynx_net.hpp"
 #include "omnilynx_external.hpp"
+#include "omnilynx_symbols.hpp"
 
 #include <tlhelp32.h>
 #include <cstdio>
@@ -100,6 +102,86 @@ HMODULE FindLoadedModule(DWORD pid, const wchar_t* dllNameOrPath) {
         } while (Module32NextW(snap.get(), &me));
     }
     return nullptr;
+}
+
+std::vector<std::pair<HMODULE, std::wstring>> FindLoadedModulesByModPrefix(DWORD pid, const std::wstring& modId) {
+    std::vector<std::pair<HMODULE, std::wstring>> out;
+    if (modId.empty()) return out;
+    std::wstring prefix = modId + L"_";
+    std::wstring exact = modId + L".dll";
+
+    ScopedHandle snap(CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid));
+    if (!snap) return out;
+
+    MODULEENTRY32W me{};
+    me.dwSize = sizeof(me);
+    if (Module32FirstW(snap.get(), &me)) {
+        do {
+            std::wstring modName(me.szModule);
+            if (_wcsicmp(modName.c_str(), exact.c_str()) == 0 ||
+                (modName.size() > prefix.size() && _wcsnicmp(modName.c_str(), prefix.c_str(), prefix.size()) == 0 &&
+                 modName.size() > 4 && _wcsicmp(modName.c_str() + modName.size() - 4, L".dll") == 0)) {
+                out.emplace_back(me.hModule, std::wstring(me.szExePath));
+            }
+        } while (Module32NextW(snap.get(), &me));
+    }
+    return out;
+}
+
+bool RunRemoteThread(HANDLE hProcess, LPTHREAD_START_ROUTINE startAddr, LPVOID arg, DWORD timeoutMs, DWORD* outExitCode = nullptr) {
+    HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll");
+    if (hNtdll) {
+        auto pfnNt = reinterpret_cast<PFN_NtCreateThreadEx>(
+            reinterpret_cast<void*>(GetProcAddress(hNtdll, "NtCreateThreadEx")));
+        if (pfnNt) {
+            HANDLE ht = nullptr;
+            if (pfnNt(&ht, THREAD_ALL_ACCESS, nullptr, hProcess, startAddr, arg, 0, 0, 0, 0, nullptr) == 0 && ht) {
+                DWORD w = WaitForSingleObject(ht, timeoutMs);
+                DWORD ec = 0;
+                GetExitCodeThread(ht, &ec);
+                CloseHandle(ht);
+                if (outExitCode) *outExitCode = ec;
+                return (w == WAIT_OBJECT_0);
+            } else if (ht) {
+                CloseHandle(ht);
+            }
+        }
+    }
+    ScopedHandle ht(CreateRemoteThread(hProcess, nullptr, 0, startAddr, arg, 0, nullptr));
+    if (ht) {
+        DWORD w = WaitForSingleObject(ht.get(), timeoutMs);
+        DWORD ec = 0;
+        GetExitCodeThread(ht.get(), &ec);
+        if (outExitCode) *outExitCode = ec;
+        return (w == WAIT_OBJECT_0);
+    }
+    return false;
+}
+
+void PrepareRemoteUnload(HANDLE hProcess, HMODULE remoteMod, const std::wstring& remoteDllPath) {
+    if (!hProcess || !remoteMod || remoteDllPath.empty()) return;
+    ScopedLibrary localMap(LoadLibraryExW(remoteDllPath.c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES));
+    if (!localMap) return;
+    FARPROC proc = GetProcAddress(localMap.get(), "Omnilynx_PrepareUnload");
+    if (!proc) return;
+    uintptr_t offset = reinterpret_cast<uintptr_t>(proc) - reinterpret_cast<uintptr_t>(localMap.get());
+    auto remoteProc = reinterpret_cast<LPTHREAD_START_ROUTINE>(reinterpret_cast<uintptr_t>(remoteMod) + offset);
+    RunRemoteThread(hProcess, remoteProc, nullptr, 5000);
+}
+
+bool EjectModuleHandle(HANDLE hProcess, HMODULE hMod, const std::wstring& remoteDllPath = L"") {
+    if (!hProcess || !hMod) return false;
+    PrepareRemoteUnload(hProcess, hMod, remoteDllPath);
+    HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+    auto freeLibAddr = reinterpret_cast<LPTHREAD_START_ROUTINE>(
+        reinterpret_cast<void*>(GetProcAddress(hKernel32, "FreeLibrary")));
+    if (!freeLibAddr) return false;
+
+    DWORD exitCode = 0;
+    if (RunRemoteThread(hProcess, freeLibAddr, hMod, 5000, &exitCode)) {
+        return exitCode != 0;
+    }
+    return false;
 }
 
 std::wstring ResolveFullPathW(const wchar_t* path) {
@@ -482,6 +564,14 @@ int CmdInject(const wchar_t* target, const wchar_t* dllPath) {
             continue;
         }
 
+        // Prevent duplicate / stale mod DLLs for the same modId inside the target process
+        for (const auto& loadedMod : FindLoadedModulesByModPrefix(pid, modId)) {
+            if (_wcsicmp(loadedMod.second.c_str(), fullPath.c_str()) != 0) {
+                TraceRuntimeLog("Injector", "Ejecting stale version of " + WideToUtf8(modId) + " from pid=" + std::to_string(pid));
+                EjectModuleHandle(hProcess.get(), loadedMod.first, loadedMod.second);
+            }
+        }
+
         IpcHandshakeHandles ipc;
         bool hasIpc = CreateIpcHandshake(pid, modId, ipc);
 
@@ -653,20 +743,21 @@ int CmdEject(const wchar_t* target, const wchar_t* dllName) {
         return 1;
     }
 
-    HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
-    auto freeLibAddr = reinterpret_cast<LPTHREAD_START_ROUTINE>(
-        reinterpret_cast<void*>(GetProcAddress(hKernel32, "FreeLibrary")));
-    if (!freeLibAddr) {
-        PrintJsonError("Failed to resolve FreeLibrary", GetLastError());
-        return 1;
-    }
-
+    const std::wstring modId = ExtractModIdFromPath(dllName ? dllName : L"");
     int ejectedCount = 0;
     DWORD firstPid = pids[0];
 
     for (DWORD pid : pids) {
-        HMODULE foundMod = FindLoadedModule(pid, dllName);
-        if (!foundMod) continue;
+        std::vector<std::pair<HMODULE, std::wstring>> toEject = FindLoadedModulesByModPrefix(pid, modId);
+        HMODULE exactMod = FindLoadedModule(pid, dllName);
+        if (exactMod) {
+            bool already = false;
+            for (const auto& item : toEject) {
+                if (item.first == exactMod) { already = true; break; }
+            }
+            if (!already) toEject.emplace_back(exactMod, std::wstring(dllName));
+        }
+        if (toEject.empty()) continue;
 
         ScopedHandle hProcess(OpenProcess(
             PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION,
@@ -674,43 +765,12 @@ int CmdEject(const wchar_t* target, const wchar_t* dllName) {
             pid));
         if (!hProcess) continue;
 
-        bool thisEjected = false;
-        HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll");
-        if (hNtdll) {
-            auto pfnNtCreateThreadEx = reinterpret_cast<PFN_NtCreateThreadEx>(
-                reinterpret_cast<void*>(GetProcAddress(hNtdll, "NtCreateThreadEx")));
-            if (pfnNtCreateThreadEx) {
-                HANDLE hThread = nullptr;
-                NTSTATUS status = pfnNtCreateThreadEx(
-                    &hThread, THREAD_ALL_ACCESS, nullptr, hProcess.get(),
-                    freeLibAddr, reinterpret_cast<LPVOID>(foundMod), 0, 0, 0, 0, nullptr);
-                if (status == 0 && hThread) {
-                    WaitForSingleObject(hThread, 10000);
-                    DWORD exitCode = 0;
-                    GetExitCodeThread(hThread, &exitCode);
-                    CloseHandle(hThread);
-                    if (exitCode != 0 || FindLoadedModule(pid, dllName) == nullptr) {
-                        thisEjected = true;
-                    }
-                } else if (hThread) {
-                    CloseHandle(hThread);
-                }
+        for (const auto& item : toEject) {
+            bool thisEjected = EjectModuleHandle(hProcess.get(), item.first, item.second);
+            if (!thisEjected && FindLoadedModule(pid, item.second.c_str()) == nullptr) {
+                thisEjected = true;
             }
-        }
-
-        if (!thisEjected) {
-            ScopedHandle hThread(CreateRemoteThread(
-                hProcess.get(), nullptr, 0, freeLibAddr, reinterpret_cast<LPVOID>(foundMod), 0, nullptr));
-            if (hThread && WaitForSingleObject(hThread.get(), 10000) == WAIT_OBJECT_0) {
-                DWORD exitCode = 0;
-                if (GetExitCodeThread(hThread.get(), &exitCode) && (exitCode != 0 || FindLoadedModule(pid, dllName) == nullptr)) {
-                    thisEjected = true;
-                }
-            }
-        }
-
-        if (thisEjected) {
-            ejectedCount++;
+            if (thisEjected) ejectedCount++;
         }
     }
 
@@ -726,6 +786,40 @@ int CmdEject(const wchar_t* target, const wchar_t* dllName) {
     printf("{\"ok\":true,\"pid\":%lu,\"count\":%d,\"ejected\":true}\n",
            static_cast<unsigned long>(firstPid),
            ejectedCount);
+    return 0;
+}
+
+int CmdEjectAll(const wchar_t* modIdArg) {
+    const std::wstring modId = ExtractModIdFromPath(modIdArg ? modIdArg : L"");
+    if (modId.empty()) {
+        PrintJsonError("Missing modId", ERROR_INVALID_PARAMETER);
+        return 1;
+    }
+
+    int ejectedCount = 0;
+    ScopedHandle snap(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
+    if (snap) {
+        PROCESSENTRY32W pe{};
+        pe.dwSize = sizeof(pe);
+        if (Process32FirstW(snap.get(), &pe)) {
+            do {
+                if (pe.th32ProcessID <= 4) continue;
+                auto matches = FindLoadedModulesByModPrefix(pe.th32ProcessID, modId);
+                if (matches.empty()) continue;
+                ScopedHandle hProcess(OpenProcess(
+                    PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION,
+                    FALSE,
+                    pe.th32ProcessID));
+                if (!hProcess) continue;
+                for (const auto& item : matches) {
+                    if (EjectModuleHandle(hProcess.get(), item.first, item.second)) {
+                        ejectedCount++;
+                    }
+                }
+            } while (Process32NextW(snap.get(), &pe));
+        }
+    }
+    printf("{\"ok\":true,\"count\":%d,\"ejected\":%s}\n", ejectedCount, ejectedCount > 0 ? "true" : "false");
     return 0;
 }
 
@@ -810,7 +904,11 @@ int CmdApply(const wchar_t* modId, const wchar_t* targetExe, const wchar_t* stat
 
     // If enabling a per-window mod and target has no visible windows yet, launch it via CreateProcessW and apply
     if (!r.ok) {
-        PrintJsonError(r.error.c_str(), r.win32Error, ("CmdApply " + WideToUtf8(modId)).c_str());
+        std::string ctx = "CmdApply " + WideToUtf8(modId);
+        const char* logCtx = (r.error == "Target process has no visible windows")
+            ? nullptr
+            : ctx.c_str();
+        PrintJsonError(r.error.c_str(), r.win32Error, logCtx);
         return 1;
     }
 
@@ -866,6 +964,11 @@ int CmdToolMod(const wchar_t* modId, const wchar_t* dllPath) {
     }
 
     TraceRuntimeLog("ToolMod", "Stopping tool-mod host mod=" + WideToUtf8(modId));
+    auto prepFn = reinterpret_cast<DWORD(WINAPI*)(LPVOID)>(
+        reinterpret_cast<void*>(GetProcAddress(hMod, "Omnilynx_PrepareUnload")));
+    if (prepFn) {
+        prepFn(nullptr);
+    }
     FreeLibrary(hMod);
     return 0;
 }
@@ -880,6 +983,160 @@ int CmdStopToolMod(const wchar_t* modId) {
     SetEvent(hStopEvent.get());
     printf("{\"ok\":true,\"stopped\":true}\n");
     return 0;
+}
+
+DWORD ReadHkcuDword(const wchar_t* subKey, const wchar_t* valueName, DWORD fallback) {
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, subKey, 0, KEY_READ, &hKey) != ERROR_SUCCESS) {
+        return fallback;
+    }
+    DWORD val = fallback;
+    DWORD type = 0;
+    DWORD size = sizeof(val);
+    if (RegQueryValueExW(hKey, valueName, nullptr, &type, reinterpret_cast<LPBYTE>(&val), &size) != ERROR_SUCCESS || type != REG_DWORD) {
+        val = fallback;
+    }
+    RegCloseKey(hKey);
+    return val;
+}
+
+bool WriteHkcuDword(const wchar_t* subKey, const wchar_t* valueName, DWORD value) {
+    HKEY hKey = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, subKey, 0, nullptr, REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, nullptr, &hKey, nullptr) != ERROR_SUCCESS) {
+        return false;
+    }
+    LSTATUS st = RegSetValueExW(hKey, valueName, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&value), sizeof(value));
+    RegCloseKey(hKey);
+    return st == ERROR_SUCCESS;
+}
+
+int CmdTweaksGet() {
+    const wchar_t* advKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced";
+    const wchar_t* persKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
+    bool taskbarCenter = ReadHkcuDword(advKey, L"TaskbarAl", 1) != 0;
+    bool darkMode = ReadHkcuDword(persKey, L"AppsUseLightTheme", 1) == 0;
+    bool transparency = ReadHkcuDword(persKey, L"EnableTransparency", 1) == 1;
+    bool clockSeconds = ReadHkcuDword(advKey, L"ShowSecondsInSystemClock", 0) == 1;
+    bool fileExtensions = ReadHkcuDword(advKey, L"HideFileExt", 1) == 0;
+    bool compactMode = ReadHkcuDword(advKey, L"UseCompactMode", 0) == 1;
+    printf("{\"taskbarCenter\":%s,\"darkMode\":%s,\"transparency\":%s,\"clockSeconds\":%s,\"fileExtensions\":%s,\"compactMode\":%s}\n",
+           taskbarCenter ? "true" : "false",
+           darkMode ? "true" : "false",
+           transparency ? "true" : "false",
+           clockSeconds ? "true" : "false",
+           fileExtensions ? "true" : "false",
+           compactMode ? "true" : "false");
+    return 0;
+}
+
+int CmdTweaksSet(const wchar_t* key, const wchar_t* valStr) {
+    const bool val = (_wcsicmp(valStr, L"1") == 0 || _wcsicmp(valStr, L"true") == 0 || _wcsicmp(valStr, L"on") == 0);
+    const wchar_t* advKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced";
+    const wchar_t* persKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
+    bool ok = false;
+    if (_wcsicmp(key, L"taskbarCenter") == 0) {
+        ok = WriteHkcuDword(advKey, L"TaskbarAl", val ? 1 : 0);
+    } else if (_wcsicmp(key, L"darkMode") == 0) {
+        ok = WriteHkcuDword(persKey, L"AppsUseLightTheme", val ? 0 : 1) &&
+             WriteHkcuDword(persKey, L"SystemUsesLightTheme", val ? 0 : 1);
+    } else if (_wcsicmp(key, L"transparency") == 0) {
+        ok = WriteHkcuDword(persKey, L"EnableTransparency", val ? 1 : 0);
+    } else if (_wcsicmp(key, L"clockSeconds") == 0) {
+        ok = WriteHkcuDword(advKey, L"ShowSecondsInSystemClock", val ? 1 : 0);
+    } else if (_wcsicmp(key, L"fileExtensions") == 0) {
+        ok = WriteHkcuDword(advKey, L"HideFileExt", val ? 0 : 1);
+    } else if (_wcsicmp(key, L"compactMode") == 0) {
+        ok = WriteHkcuDword(advKey, L"UseCompactMode", val ? 1 : 0);
+    } else {
+        PrintJsonError("Unknown tweak", ERROR_INVALID_PARAMETER);
+        return 1;
+    }
+    if (!ok) {
+        PrintJsonError("Registry write failed", GetLastError());
+        return 1;
+    }
+    DWORD_PTR r = 0;
+    SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, reinterpret_cast<LPARAM>(L"ImmersiveColorSet"), SMTO_ABORTIFHUNG, 500, &r);
+    printf("{\"ok\":true,\"message\":\"Applied to Windows immediately!\"}\n");
+    return 0;
+}
+
+int CmdDiag(const wchar_t* compiledDirOpt) {
+    MEMORYSTATUSEX mem{};
+    mem.dwLength = sizeof(mem);
+    GlobalMemoryStatusEx(&mem);
+
+    std::wstring compiledDirLower;
+    if (compiledDirOpt && compiledDirOpt[0]) {
+        compiledDirLower = compiledDirOpt;
+        for (auto& c : compiledDirLower) c = static_cast<wchar_t>(towlower(c));
+    }
+
+    printf("{\"ok\":true,\"totalRamMB\":%llu,\"availRamMB\":%llu,\"memLoadPct\":%lu,\"loadedMods\":[",
+           static_cast<unsigned long long>(mem.ullTotalPhys / (1024ULL * 1024ULL)),
+           static_cast<unsigned long long>(mem.ullAvailPhys / (1024ULL * 1024ULL)),
+           static_cast<unsigned long>(mem.dwMemoryLoad));
+
+    bool first = true;
+    ScopedHandle pSnap(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
+    if (pSnap) {
+        PROCESSENTRY32W pe{};
+        pe.dwSize = sizeof(pe);
+        if (Process32FirstW(pSnap.get(), &pe)) {
+            do {
+                if (pe.th32ProcessID <= 4) continue;
+                ScopedHandle mSnap(CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, pe.th32ProcessID));
+                if (!mSnap) continue;
+                MODULEENTRY32W me{};
+                me.dwSize = sizeof(me);
+                if (Module32FirstW(mSnap.get(), &me)) {
+                    do {
+                        std::wstring exePath(me.szExePath);
+                        std::wstring exeLower = exePath;
+                        for (auto& c : exeLower) c = static_cast<wchar_t>(towlower(c));
+                        bool match = !compiledDirLower.empty()
+                            ? (exeLower.find(compiledDirLower) != std::wstring::npos)
+                            : (exeLower.find(L"\\compiled\\") != std::wstring::npos);
+                        if (match) {
+                            if (!first) printf(",");
+                            first = false;
+                            printf("{\"pid\":%lu,\"process\":\"%s\",\"dll\":\"%s\",\"path\":\"%s\"}",
+                                   static_cast<unsigned long>(pe.th32ProcessID),
+                                   EscapeJsonUtf8(WideToUtf8(pe.szExeFile)).c_str(),
+                                   EscapeJsonUtf8(WideToUtf8(me.szModule)).c_str(),
+                                   EscapeJsonUtf8(WideToUtf8(exePath)).c_str());
+                        }
+                    } while (Module32NextW(mSnap.get(), &me));
+                }
+            } while (Process32NextW(pSnap.get(), &pe));
+        }
+    }
+    printf("]}\n");
+    return 0;
+}
+
+int CmdPrefetchPdb(const wchar_t* pePath, const wchar_t* customServer, const wchar_t* onlineCacheUrl) {
+    omnilynx::symbols::CodeViewInfo cv = omnilynx::symbols::ReadCodeViewFromFile(pePath);
+    if (!cv.valid) {
+        PrintJsonError("No valid RSDS CodeView debug info found in PE", ERROR_NOT_FOUND);
+        return 1;
+    }
+    bool ok = omnilynx::symbols::EnsureLocalPdbOutOfProcess(cv, customServer);
+    bool onlineCacheOk = false;
+    if (!ok && onlineCacheUrl && onlineCacheUrl[0]) {
+        std::unordered_map<std::wstring, uintptr_t> tmpMap;
+        onlineCacheOk = omnilynx::symbols::TryFetchOnlineSymbolCache(cv, onlineCacheUrl, tmpMap);
+        if (onlineCacheOk) ok = true;
+    }
+    std::wstring localPdb = omnilynx::symbols::GetLocalPdbPath(cv, false);
+    printf("{\"ok\":%s,\"pdbName\":\"%s\",\"symId\":\"%s\",\"age\":%lu,\"onlineCache\":%s,\"localPdb\":\"%s\"}\n",
+           ok ? "true" : "false",
+           EscapeJsonUtf8(WideToUtf8(cv.pdbName)).c_str(),
+           EscapeJsonUtf8(WideToUtf8(cv.symId)).c_str(),
+           static_cast<unsigned long>(cv.age),
+           onlineCacheOk ? "true" : "false",
+           EscapeJsonUtf8(WideToUtf8(localPdb)).c_str());
+    return ok ? 0 : 1;
 }
 
 } // namespace
@@ -911,6 +1168,9 @@ int wmain(int argc, wchar_t* argv[]) {
     if (_wcsicmp(argv[1], L"eject") == 0 && argc >= 4) {
         return CmdEject(argv[2], argv[3]);
     }
+    if (_wcsicmp(argv[1], L"eject-all") == 0 && argc >= 3) {
+        return CmdEjectAll(argv[2]);
+    }
     if (_wcsicmp(argv[1], L"sysinfo") == 0) {
         return CmdSysInfo();
     }
@@ -922,6 +1182,18 @@ int wmain(int argc, wchar_t* argv[]) {
     }
     if (_wcsicmp(argv[1], L"rollback") == 0 && argc >= 4) {
         return CmdRollback(argv[2], argv[3]);
+    }
+    if (_wcsicmp(argv[1], L"tweaks-get") == 0) {
+        return CmdTweaksGet();
+    }
+    if (_wcsicmp(argv[1], L"tweaks-set") == 0 && argc >= 4) {
+        return CmdTweaksSet(argv[2], argv[3]);
+    }
+    if (_wcsicmp(argv[1], L"diag") == 0) {
+        return CmdDiag(argc >= 3 ? argv[2] : nullptr);
+    }
+    if (_wcsicmp(argv[1], L"prefetch-pdb") == 0 && argc >= 3) {
+        return CmdPrefetchPdb(argv[2], argc >= 4 ? argv[3] : nullptr, argc >= 5 ? argv[4] : nullptr);
     }
 
     printf("{\"ok\":false,\"error\":\"Invalid arguments\"}\n");

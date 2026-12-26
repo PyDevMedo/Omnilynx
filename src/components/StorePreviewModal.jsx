@@ -129,6 +129,15 @@ export default function StorePreviewModal({ item, lang = 'ar', modsRepo = 'PyDev
                   {loading ? item.id : parsed.meta.name}
                 </h2>
                 {!loading && <span className="badge badge-indigo">v{parsed.meta.version}</span>}
+                {!loading && (
+                  <span className={`badge ${parsed.osSupport === 'win11' ? 'badge-sky' : parsed.osSupport === 'win10' ? 'badge-amber' : 'badge-emerald'}`}>
+                    {parsed.osSupport === 'win11'
+                      ? lang === 'ar' ? '🪟 ويندوز 11' : '🪟 Win 11'
+                      : parsed.osSupport === 'win10'
+                        ? lang === 'ar' ? '🖥️ ويندوز 10' : '🖥️ Win 10'
+                        : lang === 'ar' ? '🔄 10 & 11' : '🔄 Win 10 & 11'}
+                  </span>
+                )}
                 {!loading && <span className="badge badge-slate">{parsed.category}</span>}
               </div>
               <p style={{ fontSize: 12.5, color: 'var(--text-secondary)', marginTop: 4 }}>

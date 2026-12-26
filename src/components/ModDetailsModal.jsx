@@ -175,9 +175,73 @@ export default function ModDetailsModal({
     }
 
     if (field.type === 'array') {
+      const list = Array.isArray(val) ? val : [];
+      const isGroup = list.length > 0 && list.every((item) => item && typeof item === 'object' && !Array.isArray(item));
+      if (isGroup) {
+        return (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8, width: '100%', marginTop: 8 }}>
+            {list.map((sub, idx) => {
+              const subKey = Object.keys(sub).find((k) => !k.startsWith('$'));
+              if (!subKey) return null;
+              const subVal = sub[subKey];
+              const subName = sub.$name || subKey;
+              const subOpts = Array.isArray(sub.$options)
+                ? sub.$options.map((o) => {
+                    const [ov, ol] = Object.entries(o || {})[0] || ['', ''];
+                    return { value: ov, label: String(ol) };
+                  })
+                : null;
+              const updateSub = (nextVal) => {
+                setFormValues((prev) => {
+                  const arr = Array.isArray(prev[field.key]) ? [...prev[field.key]] : [...list];
+                  arr[idx] = { ...arr[idx], [subKey]: nextVal };
+                  return { ...prev, [field.key]: arr };
+                });
+              };
+              return (
+                <div key={subKey + idx} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, padding: '8px 10px', borderRadius: 8, background: 'rgba(15,23,42,0.55)' }}>
+                  <span style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>{subName}</span>
+                  {subOpts ? (
+                    <select className="input" style={{ width: 180 }} value={String(subVal ?? '')} onChange={(e) => updateSub(e.target.value)}>
+                      {subOpts.map((o) => (
+                        <option key={o.value} value={o.value} style={{ background: '#111622' }}>{o.label}</option>
+                      ))}
+                    </select>
+                  ) : typeof subVal === 'boolean' ? (
+                    <button className={`switch ${subVal ? 'on' : ''}`} onClick={() => updateSub(!subVal)}>
+                      <div className="switch-thumb" />
+                    </button>
+                  ) : typeof subVal === 'number' ? (
+                    <input type="number" className="input" style={{ width: 110 }} value={subVal} onChange={(e) => updateSub(Number(e.target.value))} />
+                  ) : (
+                    <input type="text" className="input" style={{ width: 180 }} value={typeof subVal === 'object' ? JSON.stringify(subVal) : String(subVal ?? '')} onChange={(e) => updateSub(e.target.value)} />
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        );
+      }
+      const isPrimitives = list.every((item) => typeof item !== 'object' || item === null);
+      if (isPrimitives) {
+        return (
+          <input
+            type="text"
+            className="input"
+            style={{ width: 260 }}
+            value={list.join(', ')}
+            onChange={(e) =>
+              setFormValues((prev) => ({
+                ...prev,
+                [field.key]: e.target.value.split(',').map((s) => s.trim()).filter(Boolean)
+              }))
+            }
+          />
+        );
+      }
       return (
         <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-          Advanced list ({Array.isArray(val) ? val.length : 0} items) — edit in Source Code if needed
+          Advanced list ({list.length} items) — edit in Source Code if needed
         </div>
       );
     }
@@ -245,9 +309,16 @@ export default function ModDetailsModal({
               style={{ width: 32, height: 32, objectFit: 'contain', flexShrink: 0 }}
             />
             <div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
                 <h2 style={{ fontSize: 18, fontWeight: 600 }}>{mod.parsed.meta.name}</h2>
                 <span className="badge badge-indigo">v{mod.parsed.meta.version}</span>
+                <span className={`badge ${mod.parsed.osSupport === 'win11' ? 'badge-sky' : mod.parsed.osSupport === 'win10' ? 'badge-amber' : 'badge-emerald'}`}>
+                  {mod.parsed.osSupport === 'win11'
+                    ? lang === 'ar' ? '🪟 ويندوز 11' : '🪟 Win 11'
+                    : mod.parsed.osSupport === 'win10'
+                      ? lang === 'ar' ? '🖥️ ويندوز 10' : '🖥️ Win 10'
+                      : lang === 'ar' ? '🔄 10 & 11' : '🔄 Win 10 & 11'}
+                </span>
                 <span className="badge badge-slate">{mod.origin === 'windhawk' ? 'Omnilynx Engine' : mod.origin}</span>
               </div>
               <p style={{ fontSize: 12.5, color: 'var(--text-secondary)', marginTop: 4 }}>

@@ -3,6 +3,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('wendoAPI', {
   // Mods management
   listInstalledMods: () => ipcRenderer.invoke('mods:listInstalled'),
+  getModSource: (modId) => ipcRenderer.invoke('mods:getSource', modId),
   saveModSource: (payload) => ipcRenderer.invoke('mods:saveSource', payload),
   deleteMod: (modId) => ipcRenderer.invoke('mods:delete', modId),
   toggleMod: (payload) => ipcRenderer.invoke('mods:toggle', payload),
@@ -35,6 +36,7 @@ contextBridge.exposeInMainWorld('wendoAPI', {
   // App Settings & Utilities
   getAppConfig: () => ipcRenderer.invoke('app:getConfig'),
   saveAppConfig: (config) => ipcRenderer.invoke('app:saveConfig', config),
+  getDiagnostics: () => ipcRenderer.invoke('diagnostics:getReport'),
   openExternal: (url) => ipcRenderer.invoke('app:openExternal', url),
   restartExplorer: () => ipcRenderer.invoke('app:restartExplorer')
 });

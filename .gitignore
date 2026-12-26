@@ -1,6 +1,8 @@
 node_modules/
 dist/
 release/
+release_v2/
+UserMods/
 installed_mods/
 mods_compiled/
 engine/compiler/

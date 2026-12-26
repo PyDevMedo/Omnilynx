@@ -25,9 +25,19 @@
 #include <string.h>
 #include <wchar.h>
 #ifdef __cplusplus
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdlib>
+#include <memory>
+#include <optional>
+#include <string>
 #include <vector>
 #endif
 #include "MinHook.h"
+#ifdef __cplusplus
+#include "omnilynx_symbols.hpp"
+#endif
 
 #ifndef WH_MOD_ID
 #define WH_MOD_ID L"omnilynx-mod"
@@ -199,6 +209,10 @@ static inline BOOL Wh_ApplyHookOperations(void) {
 static inline void Wh_RemoveAllHooks(void) {
     if (InterlockedExchange(&g_omnilynxMhInit, 0) == 1) {
         MH_DisableHook(MH_ALL_HOOKS);
+        // Brief grace period so any thread currently inside a hook trampoline exits before FreeLibrary
+        if (InterlockedCompareExchange(&g_omnilynxHooksCreated, 0, 0) > 0) {
+            Sleep(30);
+        }
         MH_Uninitialize();
     }
 }
@@ -567,6 +581,7 @@ static inline const WH_URL_CONTENT* Wh_GetUrlContent(
     auto fnClose = reinterpret_cast<WinHttpCloseHandleFn>(reinterpret_cast<void*>(GetProcAddress(hWinHttp, "WinHttpCloseHandle")));
     auto fnCrack = reinterpret_cast<WinHttpCrackUrlFn>(reinterpret_cast<void*>(GetProcAddress(hWinHttp, "WinHttpCrackUrl")));
     if (!fnOpen || !fnConnect || !fnOpenReq || !fnSend || !fnRecv || !fnQuery || !fnRead || !fnClose || !fnCrack) {
+        FreeLibrary(hWinHttp);
         return nullptr;
     }
 
@@ -578,15 +593,30 @@ static inline const WH_URL_CONTENT* Wh_GetUrlContent(
     uc.dwHostNameLength = 256;
     uc.lpszUrlPath = pathBuf;
     uc.dwUrlPathLength = 2048;
-    if (!fnCrack(url, 0, 0, &uc)) return nullptr;
+    if (!fnCrack(url, 0, 0, &uc)) {
+        FreeLibrary(hWinHttp);
+        return nullptr;
+    }
 
     void* hSession = fnOpen(L"Omnilynx/1.0", 0, nullptr, nullptr, 0);
-    if (!hSession) return nullptr;
+    if (!hSession) {
+        FreeLibrary(hWinHttp);
+        return nullptr;
+    }
     void* hConnect = fnConnect(hSession, host, uc.nPort, 0);
-    if (!hConnect) { fnClose(hSession); return nullptr; }
+    if (!hConnect) {
+        fnClose(hSession);
+        FreeLibrary(hWinHttp);
+        return nullptr;
+    }
     DWORD flags = (uc.nScheme == 2) ? 0x00800000u : 0u; // WINHTTP_FLAG_SECURE
     void* hReq = fnOpenReq(hConnect, L"GET", pathBuf[0] ? pathBuf : L"/", nullptr, nullptr, nullptr, flags);
-    if (!hReq) { fnClose(hConnect); fnClose(hSession); return nullptr; }
+    if (!hReq) {
+        fnClose(hConnect);
+        fnClose(hSession);
+        FreeLibrary(hWinHttp);
+        return nullptr;
+    }
 
     WH_URL_CONTENT* res = nullptr;
     if (fnSend(hReq, nullptr, 0, nullptr, 0, 0, 0) && fnRecv(hReq, nullptr)) {
@@ -626,6 +656,7 @@ static inline const WH_URL_CONTENT* Wh_GetUrlContent(
     fnClose(hReq);
     fnClose(hConnect);
     fnClose(hSession);
+    FreeLibrary(hWinHttp);
     return res;
 }
 
@@ -677,16 +708,23 @@ typedef struct WH_HOOK_SYMBOLS_OPTIONS {
     size_t optionsSize;
     PCWSTR symbolServer;
     bool noCache;
+    PCWSTR onlineCacheUrl;
+    bool noUndecoratedSymbols;
 } WH_HOOK_SYMBOLS_OPTIONS;
 
 namespace omnilynx_pdb {
 
 #ifndef SYMOPT_UNDNAME
-#define SYMOPT_UNDNAME        0x00000002
+#define SYMOPT_UNDNAME             0x00000002
 #endif
 #ifndef SYMOPT_DEFERRED_LOADS
-#define SYMOPT_DEFERRED_LOADS 0x00000004
+#define SYMOPT_DEFERRED_LOADS      0x00000004
 #endif
+#ifndef SYMOPT_NO_UNDECORATED_NAME
+#define SYMOPT_NO_UNDECORATED_NAME 0x00000800
+#endif
+
+constexpr size_t kMaxSymNameChars = 2000;
 
 #pragma pack(push, 8)
 struct SYMBOL_INFOW_RAW {
@@ -709,21 +747,41 @@ struct SYMBOL_INFOW_RAW {
 #pragma pack(pop)
 
 using SymSetOptionsFn = DWORD(WINAPI*)(DWORD);
+using SymGetOptionsFn = DWORD(WINAPI*)();
 using SymInitializeWFn = BOOL(WINAPI*)(HANDLE, PCWSTR, BOOL);
 using SymSetSearchPathWFn = BOOL(WINAPI*)(HANDLE, PCWSTR);
 using SymLoadModuleExWFn = DWORD64(WINAPI*)(HANDLE, HANDLE, PCWSTR, PCWSTR, DWORD64, DWORD, void*, DWORD);
 using SymEnumSymbolsProcW = BOOL(CALLBACK*)(SYMBOL_INFOW_RAW*, ULONG, PVOID);
 using SymEnumSymbolsWFn = BOOL(WINAPI*)(HANDLE, ULONG64, PCWSTR, SymEnumSymbolsProcW, PVOID);
+using UnDecorateSymbolNameWFn = DWORD(WINAPI*)(PCWSTR, PWSTR, DWORD, DWORD);
 
 struct SymEntry {
-    void* address;
-    wchar_t name[256];
+    void* address = nullptr;
+    std::wstring symbol;
+    std::wstring symbolDecorated;
 };
 
 struct SymSearchState {
-    SymEntry* entries;
-    size_t count;
-    size_t index;
+    std::vector<SymEntry> entries;
+    size_t index = 0;
+};
+
+struct ScopedProcessDbgHelpLock {
+    HANDLE hMutex = nullptr;
+    ScopedProcessDbgHelpLock() noexcept {
+        wchar_t name[96] = {};
+        _snwprintf_s(name, 96, _TRUNCATE, L"Local\\Omnilynx_DbgHelp_%lu", static_cast<unsigned long>(GetCurrentProcessId()));
+        hMutex = CreateMutexW(nullptr, FALSE, name);
+        if (hMutex) {
+            WaitForSingleObject(hMutex, 15000);
+        }
+    }
+    ~ScopedProcessDbgHelpLock() noexcept {
+        if (hMutex) {
+            ReleaseMutex(hMutex);
+            CloseHandle(hMutex);
+        }
+    }
 };
 
 static inline HMODULE GetDbgHelp() noexcept {
@@ -731,70 +789,73 @@ static inline HMODULE GetDbgHelp() noexcept {
     return hDbg;
 }
 
-static inline bool EnsureSymInitialized(PCWSTR customServer = nullptr) noexcept {
-    static volatile LONG s_init = 0;
-    wchar_t symCache[1024] = {};
-    ExpandEnvironmentStringsW(L"%LOCALAPPDATA%\\Omnilynx\\symbols", symCache, 1024);
-    CreateDirectoryW(symCache, nullptr);
-
-    PCWSTR server = (customServer && customServer[0]) ? customServer : L"https://msdl.microsoft.com/download/symbols";
-    wchar_t symPath[1280] = {};
-    _snwprintf_s(symPath, 1280, _TRUNCATE, L"srv*%s*%s", symCache, server);
-
-    if (InterlockedCompareExchange(&s_init, 1, 0) == 0) {
-        HMODULE hDbg = GetDbgHelp();
-        if (!hDbg) {
-            InterlockedExchange(&s_init, 0);
-            return false;
+static inline bool EnsureSymInitialized(PCWSTR localSearchPath = nullptr) noexcept {
+    wchar_t symEnv[64] = {};
+    if (GetEnvironmentVariableW(L"OMNILYNX_DBGHELP_INIT", symEnv, 64) > 0 && symEnv[0] == L'1') {
+        if (localSearchPath && localSearchPath[0]) {
+            HMODULE hDbg = GetDbgHelp();
+            auto symSetPath = hDbg ? reinterpret_cast<SymSetSearchPathWFn>(reinterpret_cast<void*>(GetProcAddress(hDbg, "SymSetSearchPathW"))) : nullptr;
+            if (symSetPath) symSetPath(GetCurrentProcess(), localSearchPath);
         }
-        auto symSetOpts = reinterpret_cast<SymSetOptionsFn>(reinterpret_cast<void*>(GetProcAddress(hDbg, "SymSetOptions")));
-        auto symInitW = reinterpret_cast<SymInitializeWFn>(reinterpret_cast<void*>(GetProcAddress(hDbg, "SymInitializeW")));
-        if (!symInitW) {
-            InterlockedExchange(&s_init, 0);
-            return false;
-        }
-        if (symSetOpts) {
-            symSetOpts(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS);
-        }
-        if (!symInitW(GetCurrentProcess(), symPath, FALSE)) {
-            InterlockedExchange(&s_init, 0);
-            return false;
-        }
-    } else if (customServer && customServer[0]) {
-        HMODULE hDbg = GetDbgHelp();
-        auto symSetPath = reinterpret_cast<SymSetSearchPathWFn>(reinterpret_cast<void*>(GetProcAddress(hDbg, "SymSetSearchPathW")));
-        if (symSetPath) symSetPath(GetCurrentProcess(), symPath);
+        return true;
     }
+
+    HMODULE hDbg = GetDbgHelp();
+    if (!hDbg) return false;
+    auto symSetOpts = reinterpret_cast<SymSetOptionsFn>(reinterpret_cast<void*>(GetProcAddress(hDbg, "SymSetOptions")));
+    auto symInitW = reinterpret_cast<SymInitializeWFn>(reinterpret_cast<void*>(GetProcAddress(hDbg, "SymInitializeW")));
+    if (!symInitW) return false;
+
+    std::wstring searchPath = (localSearchPath && localSearchPath[0])
+        ? std::wstring(localSearchPath)
+        : omnilynx::symbols::GetSymbolsRootDir(false);
+
+    if (symSetOpts) {
+        symSetOpts(SYMOPT_DEFERRED_LOADS | SYMOPT_NO_UNDECORATED_NAME);
+    }
+    if (!symInitW(GetCurrentProcess(), searchPath.c_str(), FALSE)) {
+        // Another module/profiler may have already initialized dbghelp in this process;
+        // update search path and proceed without failing.
+        auto symSetPath = reinterpret_cast<SymSetSearchPathWFn>(reinterpret_cast<void*>(GetProcAddress(hDbg, "SymSetSearchPathW")));
+        if (symSetPath && !searchPath.empty()) {
+            symSetPath(GetCurrentProcess(), searchPath.c_str());
+        }
+    }
+    SetEnvironmentVariableW(L"OMNILYNX_DBGHELP_INIT", L"1");
     return true;
 }
 
-static inline DWORD64 LoadModuleSymbols(HMODULE hModule, PCWSTR customServer = nullptr) noexcept {
-    if (!EnsureSymInitialized(customServer)) return 0;
+static inline void CleanupSymbols() noexcept {
+    // Intentionally do NOT call SymCleanup(GetCurrentProcess()) here because
+    // dbghelp state is process-global and shared across multiple mods in one host.
+}
+
+static inline DWORD64 LoadModuleSymbolsLocalOnly(HMODULE hModule, const omnilynx::symbols::CodeViewInfo& cv) noexcept {
+    std::wstring localPdb = omnilynx::symbols::GetLocalPdbPath(cv, false);
+    std::wstring pdbDir;
+    if (!localPdb.empty() && GetFileAttributesW(localPdb.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        size_t sl = localPdb.rfind(L'\\');
+        if (sl != std::wstring::npos) pdbDir = localPdb.substr(0, sl);
+    }
+
+    if (!EnsureSymInitialized(pdbDir.empty() ? nullptr : pdbDir.c_str())) return 0;
     HMODULE hDbg = GetDbgHelp();
     auto symLoad = reinterpret_cast<SymLoadModuleExWFn>(reinterpret_cast<void*>(GetProcAddress(hDbg, "SymLoadModuleExW")));
     if (!symLoad) return 0;
 
+    if (!pdbDir.empty()) {
+        auto symSetPath = reinterpret_cast<SymSetSearchPathWFn>(reinterpret_cast<void*>(GetProcAddress(hDbg, "SymSetSearchPathW")));
+        if (symSetPath) symSetPath(GetCurrentProcess(), pdbDir.c_str());
+    }
+
     wchar_t modPath[1024] = {};
     if (!GetModuleFileNameW(hModule, modPath, 1024)) return 0;
-    return symLoad(GetCurrentProcess(), nullptr, modPath, nullptr, reinterpret_cast<DWORD64>(hModule), 0, nullptr, 0);
-}
-
-static inline void GetSymbolCacheFile(wchar_t* outBuf, DWORD chars) noexcept {
-    wchar_t dir[1024] = {};
-    ExpandEnvironmentStringsW(L"%LOCALAPPDATA%\\Omnilynx\\symbols", dir, 1024);
-    CreateDirectoryW(dir, nullptr);
-    _snwprintf_s(outBuf, chars, _TRUNCATE, L"%s\\cache.ini", dir);
-}
-
-static inline DWORD GetOsBuildNumber() noexcept {
-    using RtlGetVersionFn = LONG(WINAPI*)(OSVERSIONINFOEXW*);
-    HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll");
-    if (!hNtdll) return 0;
-    auto fn = reinterpret_cast<RtlGetVersionFn>(reinterpret_cast<void*>(GetProcAddress(hNtdll, "RtlGetVersion")));
-    if (!fn) return 0;
-    OSVERSIONINFOEXW osvi{};
-    osvi.dwOSVersionInfoSize = sizeof(osvi);
-    return (fn(&osvi) == 0) ? osvi.dwBuildNumber : 0;
+    DWORD64 base = symLoad(GetCurrentProcess(), nullptr, modPath, nullptr, reinterpret_cast<DWORD64>(hModule), 0, nullptr, 0);
+    if (base == 0) {
+        // If already loaded by another mod in this process, return the module base address
+        base = reinterpret_cast<DWORD64>(hModule);
+    }
+    return base;
 }
 
 } // namespace omnilynx_pdb
@@ -805,7 +866,10 @@ static inline HANDLE Wh_FindFirstSymbol(
     WH_FIND_SYMBOL* findData)
 {
     if (!hModule || !findData) return nullptr;
-    DWORD64 modBase = omnilynx_pdb::LoadModuleSymbols(hModule);
+    omnilynx_pdb::ScopedProcessDbgHelpLock lock;
+
+    omnilynx::symbols::CodeViewInfo cv = omnilynx::symbols::ReadCodeViewFromMemory(hModule);
+    DWORD64 modBase = omnilynx_pdb::LoadModuleSymbolsLocalOnly(hModule, cv);
     if (!modBase) return nullptr;
 
     HMODULE hDbg = omnilynx_pdb::GetDbgHelp();
@@ -813,47 +877,64 @@ static inline HANDLE Wh_FindFirstSymbol(
         reinterpret_cast<void*>(GetProcAddress(hDbg, "SymEnumSymbolsW")));
     if (!symEnum) return nullptr;
 
-    if (options && options->noUnmangle) {
-        auto symSetOpts = reinterpret_cast<omnilynx_pdb::SymSetOptionsFn>(
-            reinterpret_cast<void*>(GetProcAddress(hDbg, "SymSetOptions")));
-        if (symSetOpts) symSetOpts(SYMOPT_DEFERRED_LOADS);
+    auto symGetOpts = reinterpret_cast<omnilynx_pdb::SymGetOptionsFn>(
+        reinterpret_cast<void*>(GetProcAddress(hDbg, "SymGetOptions")));
+    auto symSetOpts = reinterpret_cast<omnilynx_pdb::SymSetOptionsFn>(
+        reinterpret_cast<void*>(GetProcAddress(hDbg, "SymSetOptions")));
+    auto unDecorate = reinterpret_cast<omnilynx_pdb::UnDecorateSymbolNameWFn>(
+        reinterpret_cast<void*>(GetProcAddress(hDbg, "UnDecorateSymbolNameW")));
+
+    DWORD prevOpts = symGetOpts ? symGetOpts() : 0;
+    if (symSetOpts) {
+        // Keep raw decorated names in pSym->Name so symbolDecorated is always accurate
+        symSetOpts((prevOpts & ~SYMOPT_UNDNAME) | SYMOPT_DEFERRED_LOADS | SYMOPT_NO_UNDECORATED_NAME);
     }
 
-    auto* state = static_cast<omnilynx_pdb::SymSearchState*>(calloc(1, sizeof(omnilynx_pdb::SymSearchState)));
+    auto* state = new (std::nothrow) omnilynx_pdb::SymSearchState();
     if (!state) return nullptr;
 
     struct CollectCtx {
         omnilynx_pdb::SymSearchState* state;
-        size_t cap;
-    } ctx{ state, 0 };
+        omnilynx_pdb::UnDecorateSymbolNameWFn unDecorate;
+        bool noUnmangle;
+    } ctx{ state, unDecorate, (options && options->noUnmangle != FALSE) };
 
     auto enumCb = [](omnilynx_pdb::SYMBOL_INFOW_RAW* pSym, ULONG, PVOID userCtx) -> BOOL {
         auto* c = static_cast<CollectCtx*>(userCtx);
-        if (!pSym || !pSym->Address) return TRUE;
-        if (c->state->count >= c->cap) {
-            size_t newCap = c->cap ? c->cap * 2 : 256;
-            auto* grown = static_cast<omnilynx_pdb::SymEntry*>(
-                realloc(c->state->entries, newCap * sizeof(omnilynx_pdb::SymEntry)));
-            if (!grown) return FALSE;
-            c->state->entries = grown;
-            c->cap = newCap;
-        }
-        omnilynx_pdb::SymEntry& e = c->state->entries[c->state->count++];
+        if (!pSym || !pSym->Address || !pSym->Name[0]) return TRUE;
+
+        omnilynx_pdb::SymEntry e;
         e.address = reinterpret_cast<void*>(static_cast<uintptr_t>(pSym->Address));
-        wcsncpy_s(e.name, 256, pSym->Name, _TRUNCATE);
+        e.symbolDecorated = std::wstring(pSym->Name);
+
+        if (!c->noUnmangle && c->unDecorate && pSym->Name[0] == L'?') {
+            wchar_t undBuf[omnilynx_pdb::kMaxSymNameChars] = {};
+            DWORD len = c->unDecorate(pSym->Name, undBuf, static_cast<DWORD>(omnilynx_pdb::kMaxSymNameChars), 0);
+            if (len > 0) {
+                e.symbol = std::wstring(undBuf, len);
+            } else {
+                e.symbol = e.symbolDecorated;
+            }
+        } else {
+            e.symbol = e.symbolDecorated;
+        }
+        c->state->entries.push_back(std::move(e));
         return TRUE;
     };
 
     symEnum(GetCurrentProcess(), modBase, L"*", enumCb, &ctx);
-    if (state->count == 0) {
-        free(state->entries);
-        free(state);
+    if (symSetOpts && prevOpts != 0) {
+        symSetOpts(prevOpts);
+    }
+
+    if (state->entries.empty()) {
+        delete state;
         return nullptr;
     }
 
     findData->address = state->entries[0].address;
-    findData->symbol = state->entries[0].name;
-    findData->symbolDecorated = state->entries[0].name;
+    findData->symbol = state->entries[0].symbol.c_str();
+    findData->symbolDecorated = state->entries[0].symbolDecorated.c_str();
     state->index = 1;
     return reinterpret_cast<HANDLE>(state);
 }
@@ -861,11 +942,11 @@ static inline HANDLE Wh_FindFirstSymbol(
 static inline BOOL Wh_FindNextSymbol(HANDLE symSearch, WH_FIND_SYMBOL* findData) {
     if (!symSearch || !findData) return FALSE;
     auto* state = reinterpret_cast<omnilynx_pdb::SymSearchState*>(symSearch);
-    if (state->index >= state->count) return FALSE;
-    omnilynx_pdb::SymEntry& e = state->entries[state->index++];
+    if (state->index >= state->entries.size()) return FALSE;
+    const omnilynx_pdb::SymEntry& e = state->entries[state->index++];
     findData->address = e.address;
-    findData->symbol = e.name;
-    findData->symbolDecorated = e.name;
+    findData->symbol = e.symbol.c_str();
+    findData->symbolDecorated = e.symbolDecorated.c_str();
     return TRUE;
 }
 
@@ -884,8 +965,7 @@ static inline BOOL Wh_FindNextSymbol2(HANDLE symSearch, WH_FIND_SYMBOL* findData
 static inline void Wh_FindCloseSymbol(HANDLE symSearch) {
     if (!symSearch) return;
     auto* state = reinterpret_cast<omnilynx_pdb::SymSearchState*>(symSearch);
-    free(state->entries);
-    free(state);
+    delete state;
 }
 
 static inline bool Wh_HookSymbols(
@@ -901,65 +981,92 @@ static inline bool Wh_HookSymbols(
     const wchar_t* baseName = wcsrchr(modName, L'\\');
     baseName = baseName ? baseName + 1 : modName;
 
-    wchar_t cacheIni[1024] = {};
-    omnilynx_pdb::GetSymbolCacheFile(cacheIni, 1024);
-    DWORD osBuild = omnilynx_pdb::GetOsBuildNumber();
-
+    omnilynx::symbols::CodeViewInfo cv = omnilynx::symbols::ReadCodeViewFromMemory(module);
     bool useCache = !(options && options->noCache);
+    bool noUndec = (options && options->noUndecoratedSymbols);
     size_t resolvedCount = 0;
 
     std::vector<void*> resolvedAddrs(symbolHooksCount, nullptr);
-    if (useCache) {
+    std::unordered_map<std::wstring, uintptr_t> rvaMap;
+
+    if (useCache && cv.valid && omnilynx::symbols::LoadRvaCache(cv, rvaMap)) {
         for (size_t i = 0; i < symbolHooksCount; ++i) {
             if (!symbolHooks[i].symbols || symbolHooks[i].symbolsCount == 0) continue;
-            wchar_t key[320] = {};
-            _snwprintf_s(key, 320, _TRUNCATE, L"%lu_%s_%s",
-                         static_cast<unsigned long>(osBuild), baseName, symbolHooks[i].symbols[0]);
-            wchar_t rvaBuf[32] = {};
-            if (GetPrivateProfileStringW(L"RVACache", key, L"", rvaBuf, 32, cacheIni) > 0) {
-                unsigned long long rva = wcstoull(rvaBuf, nullptr, 16);
-                if (rva > 0) {
-                    resolvedAddrs[i] = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(module) + static_cast<uintptr_t>(rva));
+            for (size_t j = 0; j < symbolHooks[i].symbolsCount; ++j) {
+                const wchar_t* symName = symbolHooks[i].symbols[j];
+                if (!symName) continue;
+                auto it = rvaMap.find(symName);
+                if (it != rvaMap.end() && it->second > 0) {
+                    resolvedAddrs[i] = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(module) + it->second);
                     resolvedCount++;
+                    break;
                 }
             }
         }
     }
 
     if (resolvedCount < symbolHooksCount) {
-        if (options && options->symbolServer) {
-            omnilynx_pdb::EnsureSymInitialized(options->symbolServer);
-        }
+        WH_FIND_SYMBOL_OPTIONS findOpts{};
+        findOpts.optionsSize = sizeof(findOpts);
+        findOpts.noUnmangle = noUndec ? TRUE : FALSE;
+
+        std::vector<void*> fallbackAddrs(symbolHooksCount, nullptr);
+        std::vector<const wchar_t*> fallbackSyms(symbolHooksCount, nullptr);
+
         WH_FIND_SYMBOL sym{};
-        HANDLE hSearch = Wh_FindFirstSymbol(module, nullptr, &sym);
+        HANDLE hSearch = Wh_FindFirstSymbol(module, &findOpts, &sym);
+        bool cacheDirty = false;
         if (hSearch) {
             do {
                 for (size_t i = 0; i < symbolHooksCount; ++i) {
                     if (resolvedAddrs[i] || !symbolHooks[i].symbols) continue;
                     for (size_t j = 0; j < symbolHooks[i].symbolsCount; ++j) {
                         const wchar_t* targetSym = symbolHooks[i].symbols[j];
-                        if (targetSym && (_wcsicmp(sym.symbol, targetSym) == 0 || wcsstr(sym.symbol, targetSym) != nullptr)) {
+                        if (!targetSym) continue;
+                        bool exactMatch = false;
+                        if (noUndec) {
+                            exactMatch = (sym.symbolDecorated && _wcsicmp(sym.symbolDecorated, targetSym) == 0);
+                        } else {
+                            exactMatch = (sym.symbol && _wcsicmp(sym.symbol, targetSym) == 0) ||
+                                         (sym.symbolDecorated && _wcsicmp(sym.symbolDecorated, targetSym) == 0);
+                        }
+                        if (exactMatch) {
                             resolvedAddrs[i] = sym.address;
                             resolvedCount++;
-                            if (useCache && sym.address) {
+                            if (useCache && cv.valid && sym.address) {
                                 uintptr_t rva = reinterpret_cast<uintptr_t>(sym.address) - reinterpret_cast<uintptr_t>(module);
-                                wchar_t key[320] = {};
-                                _snwprintf_s(key, 320, _TRUNCATE, L"%lu_%s_%s",
-                                             static_cast<unsigned long>(osBuild), baseName, symbolHooks[i].symbols[0]);
-                                wchar_t rvaBuf[32] = {};
-                                _snwprintf_s(rvaBuf, 32, _TRUNCATE, L"%llx", static_cast<unsigned long long>(rva));
-                                WritePrivateProfileStringW(L"RVACache", key, rvaBuf, cacheIni);
+                                rvaMap[targetSym] = rva;
+                                cacheDirty = true;
                             }
                             break;
                         }
+                        if (!noUndec && !fallbackAddrs[i] && sym.symbol && wcsstr(sym.symbol, targetSym) != nullptr) {
+                            fallbackAddrs[i] = sym.address;
+                            fallbackSyms[i] = targetSym;
+                        }
                     }
                 }
-            } while (Wh_FindNextSymbol(hSearch, &sym));
+            } while (resolvedCount < symbolHooksCount && Wh_FindNextSymbol(hSearch, &sym));
             Wh_FindCloseSymbol(hSearch);
+        }
+        for (size_t i = 0; i < symbolHooksCount; ++i) {
+            if (!resolvedAddrs[i] && fallbackAddrs[i]) {
+                resolvedAddrs[i] = fallbackAddrs[i];
+                resolvedCount++;
+                if (useCache && cv.valid && fallbackSyms[i]) {
+                    uintptr_t rva = reinterpret_cast<uintptr_t>(fallbackAddrs[i]) - reinterpret_cast<uintptr_t>(module);
+                    rvaMap[fallbackSyms[i]] = rva;
+                    cacheDirty = true;
+                }
+            }
+        }
+        if (cacheDirty && cv.valid) {
+            omnilynx::symbols::SaveRvaCache(cv, rvaMap);
         }
     }
 
-    Omnilynx_TraceLog("Wh_HookSymbols module=%ls resolved=%zu/%zu", baseName, resolvedCount, symbolHooksCount);
+    Omnilynx_TraceLog("Wh_HookSymbols module=%ls symId=%ls resolved=%zu/%zu",
+                      baseName, cv.valid ? cv.symId.c_str() : L"(none)", resolvedCount, symbolHooksCount);
     bool allRequiredOk = true;
     for (size_t i = 0; i < symbolHooksCount; ++i) {
         const wchar_t* symName = (symbolHooks[i].symbols && symbolHooks[i].symbolsCount > 0) ? symbolHooks[i].symbols[0] : L"(unknown)";
@@ -994,6 +1101,35 @@ static inline bool Wh_HookSymbols(
 #ifndef WENDO_NO_DLLMAIN
 static HANDLE g_omnilynxInitThread = nullptr;
 static volatile LONG g_omnilynxUnloading = 0;
+static volatile LONG g_omnilynxInitCompleted = 0;
+static volatile LONG g_omnilynxPreparedUnload = 0;
+
+extern "C" __declspec(dllexport) inline DWORD WINAPI Omnilynx_PrepareUnload(LPVOID) {
+    if (InterlockedExchange(&g_omnilynxPreparedUnload, 1) == 1) {
+        return 0;
+    }
+    InterlockedExchange(&g_omnilynxUnloading, 1);
+    if (g_omnilynxInitThread) {
+        WaitForSingleObject(g_omnilynxInitThread, 5000);
+        CloseHandle(g_omnilynxInitThread);
+        g_omnilynxInitThread = nullptr;
+    }
+#ifdef __GNUC__
+    if (Wh_ModBeforeUninit && InterlockedCompareExchange(&g_omnilynxInitCompleted, 1, 1) == 1) {
+        Wh_ModBeforeUninit();
+    }
+#endif
+    Wh_RemoveAllHooks();
+    if (InterlockedCompareExchange(&g_omnilynxInitCompleted, 0, 0) == 1) {
+#ifdef __GNUC__
+        if (Wh_ModUninit) Wh_ModUninit();
+#else
+        Wh_ModUninit();
+#endif
+    }
+    omnilynx_pdb::CleanupSymbols();
+    return 0;
+}
 
 static inline void Omnilynx_SignalHandshake(BOOL modInitOk, BOOL hooksOk) {
     DWORD pid = GetCurrentProcessId();
@@ -1051,6 +1187,7 @@ static DWORD WINAPI OmnilynxInitThreadProc(LPVOID) {
         initOk = Wh_ModInit();
         Omnilynx_TraceLog("Wh_ModInit() returned %d", static_cast<int>(initOk));
         if (initOk) {
+            InterlockedExchange(&g_omnilynxInitCompleted, 1);
             hooksOk = Wh_ApplyHookOperations();
             Omnilynx_TraceLog("Wh_ApplyHookOperations() returned %d", hooksOk ? 1 : 0);
 #ifdef __GNUC__
@@ -1075,32 +1212,25 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
             if (GetEnvironmentVariableW(L"OMNILYNX_INJECTOR_NO_INIT", skipBuf, 8) > 0 && skipBuf[0] == L'1') {
                 break;
             }
-            Omnilynx_TraceLog("DLL_PROCESS_ATTACH mod=%ls", WH_MOD_ID);
             InterlockedExchange(&g_omnilynxUnloading, 0);
+            InterlockedExchange(&g_omnilynxInitCompleted, 0);
+            InterlockedExchange(&g_omnilynxPreparedUnload, 0);
             g_omnilynxInitThread = CreateThread(nullptr, 0, OmnilynxInitThreadProc, nullptr, 0, nullptr);
-            if (!g_omnilynxInitThread) {
-                Omnilynx_TraceLog("CreateThread(OmnilynxInitThreadProc) FAILED err=%lu", static_cast<unsigned long>(GetLastError()));
-            }
             break;
         }
         case DLL_PROCESS_DETACH: {
             InterlockedExchange(&g_omnilynxUnloading, 1);
             if (g_omnilynxInitThread) {
-                if (lpReserved == nullptr) {
-                    WaitForSingleObject(g_omnilynxInitThread, 3000);
-                }
                 CloseHandle(g_omnilynxInitThread);
                 g_omnilynxInitThread = nullptr;
             }
-#ifdef __GNUC__
-            if (Wh_ModBeforeUninit) Wh_ModBeforeUninit();
-#endif
-            Wh_RemoveAllHooks();
-#ifdef __GNUC__
-            if (Wh_ModUninit) Wh_ModUninit();
-#else
-            Wh_ModUninit();
-#endif
+            // Only disable hooks as last resort if Omnilynx_PrepareUnload was not called;
+            // never invoke Wh_ModUninit or WaitForSingleObject inside OS Loader Lock.
+            if (lpReserved == nullptr && InterlockedCompareExchange(&g_omnilynxPreparedUnload, 1, 1) == 0) {
+                if (InterlockedExchange(&g_omnilynxMhInit, 0) == 1) {
+                    MH_DisableHook(MH_ALL_HOOKS);
+                }
+            }
             break;
         }
     }

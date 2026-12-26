@@ -16,6 +16,7 @@
     "directories": {
       "output": "release"
     },
+    "afterPack": "scripts/set_exe_icon.cjs",
     "files": [
       "dist/**/*",
       "public/**/*",
@@ -27,12 +28,8 @@
         "to": "engine"
       },
       {
-        "from": "installed_mods",
-        "to": "installed_mods",
-        "filter": [
-          "omnilynx-*.wh.cpp",
-          "wendo-*.wh.cpp"
-        ]
+        "from": "public/omnilynx-logo.ico",
+        "to": "omnilynx-logo.ico"
       }
     ],
     "win": {

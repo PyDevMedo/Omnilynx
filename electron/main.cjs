@@ -1,8 +1,10 @@
-const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, protocol, net } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const os = require('os');
 const crypto = require('crypto');
 const { execFile, spawn } = require('child_process');
+const { pathToFileURL } = require('url');
 const https = require('https');
 
 const isDev = !app.isPackaged;
@@ -29,8 +31,13 @@ const ENGINE_INCLUDE = path.join(RESOURCES_DIR, 'engine', 'include');
 const ENGINE_LIB = path.join(RESOURCES_DIR, 'engine', 'lib');
 const BUNDLED_MODS_DIR = path.join(RESOURCES_DIR, 'installed_mods');
 
-// Dedicated Omnilynx folders inside the app's own directory
-const MODS_SOURCE_DIR = path.join(DATA_DIR, 'Mods');
+// Dedicated Omnilynx folders inside the app's own directory.
+// In dev, DATA_DIR/mods is the 1,013-mod store repo (case-insensitive on Windows),
+// so use UserMods when the store repo is present to avoid loading 1,013 store files as installed mods.
+const HAS_STORE_REPO = fs.existsSync(path.join(DATA_DIR, 'mods', 'omnilynx-store.json'));
+const MODS_SOURCE_DIR = HAS_STORE_REPO
+  ? path.join(DATA_DIR, 'UserMods')
+  : path.join(DATA_DIR, 'Mods');
 const MODS_COMPILED_DIR = path.join(DATA_DIR, 'Compiled');
 const CONFIG_DIR = path.join(DATA_DIR, 'Config');
 const COMPILER_DIR = path.join(DATA_DIR, 'Compiler');
@@ -86,21 +93,6 @@ function ensureDirs() {
     }
   }
   cleanupStaleCompiledDlls();
-  // Seed starter Omnilynx standalone mods into C:\Omnilynx\Mods if missing
-  if (fs.existsSync(BUNDLED_MODS_DIR)) {
-    for (const file of fs.readdirSync(BUNDLED_MODS_DIR)) {
-      if (file.startsWith('omnilynx-') || file.startsWith('wendo-')) {
-        if (file.endsWith('.omni.cpp') || file.endsWith('.wh.cpp')) {
-          const modId = stripModExt(file);
-          const targetOmni = path.join(MODS_SOURCE_DIR, `${modId}.omni.cpp`);
-          const targetWh = path.join(MODS_SOURCE_DIR, `${modId}.wh.cpp`);
-          if (!fs.existsSync(targetOmni) && !fs.existsSync(targetWh)) {
-            fs.copyFileSync(path.join(BUNDLED_MODS_DIR, file), targetOmni);
-          }
-        }
-      }
-    }
-  }
 }
 
 function stripModExt(fileName) {
@@ -177,6 +169,16 @@ function findCompiler() {
 
   for (const p of candidates) {
     if (fs.existsSync(p)) return p;
+  }
+
+  // Fallback: search system PATH for clang++.exe or g++.exe
+  const pathEnv = process.env.PATH || '';
+  for (const dir of pathEnv.split(path.delimiter)) {
+    if (!dir) continue;
+    for (const exe of ['clang++.exe', 'g++.exe']) {
+      const full = path.join(dir, exe);
+      if (fs.existsSync(full)) return full;
+    }
   }
   return null;
 }
@@ -266,6 +268,29 @@ function extractTargetRulesFromCode(code) {
 
 const runningToolMods = new Map();
 const modRulesCache = new Map();
+const modDiagnostics = new Map(); // modId -> { stage, ok, error, hooksCreated, updatedAt }
+const modOpLocks = new Map();
+
+function withModLock(modId, fn) {
+  const prev = modOpLocks.get(modId) || Promise.resolve();
+  const next = prev.then(fn, fn);
+  modOpLocks.set(modId, next.catch(() => {}));
+  return next;
+}
+
+function recordModDiag(modId, stage, ok, error = '', hooksCreated = 0) {
+  if (modDiagnostics.size > 300) {
+    const oldest = modDiagnostics.keys().next().value;
+    if (oldest) modDiagnostics.delete(oldest);
+  }
+  modDiagnostics.set(modId, {
+    stage,
+    ok: Boolean(ok),
+    error: error || '',
+    hooksCreated: Number(hooksCreated) || 0,
+    updatedAt: new Date().toISOString()
+  });
+}
 
 function getCachedModRules(modId, srcPath) {
   try {
@@ -274,6 +299,10 @@ function getCachedModRules(modId, srcPath) {
     if (cached && cached.mtime === mtime) return cached.rules;
     const code = fs.readFileSync(srcPath, 'utf8');
     const rules = extractTargetRulesFromCode(code);
+    if (modRulesCache.size >= 200) {
+      const oldest = modRulesCache.keys().next().value;
+      if (oldest) modRulesCache.delete(oldest);
+    }
     modRulesCache.set(modId, { mtime, rules });
     return rules;
   } catch {
@@ -372,12 +401,118 @@ function writeSettingsIni(state, latestSettings = null) {
   fs.writeFileSync(SETTINGS_INI, '\ufeff' + lines.join('\r\n'), 'utf16le');
 }
 
+function tokenizeCompilerOptions(raw = '') {
+  const tokens = [];
+  const re = /"([^"]*)"|'([^']*)'|(\S+)/g;
+  let m;
+  while ((m = re.exec(raw)) !== null) {
+    tokens.push(m[1] ?? m[2] ?? m[3]);
+  }
+  const out = [];
+  const twoTokenFlags = new Set(['-include', '-isystem', '-D', '-I', '-L', '-l', '-x', '-target']);
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (!tok.startsWith('-')) continue;
+    out.push(tok);
+    if (twoTokenFlags.has(tok) && i + 1 < tokens.length && !tokens[i + 1].startsWith('-')) {
+      out.push(tokens[++i]);
+    }
+  }
+  return out;
+}
+
+function getCompilerSysLibDir(compilerPath) {
+  const binDir = path.dirname(compilerPath);
+  const rootDir = path.dirname(binDir);
+  const candidates = [
+    path.join(rootDir, 'x86_64-w64-mingw32', 'lib'),
+    path.join(rootDir, 'lib')
+  ];
+  for (const dir of candidates) {
+    if (fs.existsSync(dir)) return dir;
+  }
+  return null;
+}
+
+function detectRequiredWindowsLibs(code, compilerPath, existingFlags) {
+  const sysLibDir = getCompilerSysLibDir(compilerPath);
+  if (!sysLibDir) return [];
+
+  const already = new Set(
+    existingFlags.filter((f) => f.startsWith('-l')).map((f) => f.slice(2).toLowerCase())
+  );
+  const detected = new Set();
+
+  // 1. Honor #pragma comment(lib, "foo.lib") ignored by clang --target=x86_64-w64-windows-gnu
+  const pragmaRe = /#\s*pragma\s+comment\s*\(\s*lib\s*,\s*"([^"]+)"\s*\)/gi;
+  let pm;
+  while ((pm = pragmaRe.exec(code)) !== null) {
+    const libName = pm[1].trim().replace(/\.lib$/i, '').toLowerCase();
+    if (libName && !already.has(libName)) detected.add(libName);
+  }
+
+  // 2. Targeted API/header-based import library detection (only links when referenced and available)
+  const libRules = [
+    { lib: 'ntdll', re: /\b(NtQueryKey|NtDeleteKey|NtQuerySystemInformation|NtQueryInformationProcess|RtlGetVersion|RtlInitUnicodeString|NtOpenKey)\b/ },
+    { lib: 'comdlg32', re: /\b(GetOpenFileNameW|GetSaveFileNameW|ChooseColorW|CommDlgExtendedError)\b/ },
+    { lib: 'propsys', re: /\b(PSFormatForDisplayAlloc|PSGetPropertyKeyFromName|PSGetPropertyDescription|PropVariantTo|VariantToPropVariant|PropVariantClear)\b/ },
+    { lib: 'crypt32', re: /\b(CryptStringToBinaryA|CryptStringToBinaryW|CryptBinaryToString|CertOpenStore)\b/ },
+    { lib: 'wtsapi32', re: /\b(WTSRegisterSessionNotification|WTSQuerySessionInformationW|WTSEnumerateProcessesW|WTSQueryUserToken)\b/ },
+    { lib: 'wevtapi', re: /\b(EvtQuery|EvtNext|EvtCreateRenderContext|EvtRender)\b/ },
+    { lib: 'powrprof', re: /\b(SetSuspendState|PowerGetActiveScheme|PowerSettingRegisterNotification|PowerReadACValue)\b/ },
+    { lib: 'oleacc', re: /\b(AccessibleObjectFromPoint|AccessibleObjectFromWindow|LresultFromObject|ObjectFromLresult)\b/ },
+    { lib: 'bcrypt', re: /\b(BCryptOpenAlgorithmProvider|BCryptCreateHash|BCryptHashData|BCryptHash)\b/ },
+    { lib: 'urlmon', re: /\b(URLDownloadToFileW|CoInternetCreateSecurityManager)\b/ },
+    { lib: 'ws2_32', re: /\b(WSAStartup|WSACleanup|WSASocketW|getaddrinfo)\b/ },
+    { lib: 'imm32', re: /\b(ImmGetDefaultIMEWnd|ImmGetContext|ImmGetOpenStatus)\b/ },
+    { lib: 'iphlpapi', re: /\b(GetAdaptersAddresses|GetExtendedTcpTable|NotifyIpInterfaceChange)\b/ },
+    { lib: 'pdh', re: /\b(PdhOpenQueryW|PdhCloseQuery|PdhAddEnglishCounterW|PdhCollectQueryData)\b/ },
+    { lib: 'secur32', re: /\b(GetUserNameExW|AcquireCredentialsHandleW)\b/ },
+    { lib: 'hid', re: /\b(HidP_GetCaps|HidD_GetAttributes)\b/ },
+    { lib: 'dxva2', re: /\b(GetNumberOfPhysicalMonitorsFromHMONITOR|GetPhysicalMonitorsFromHMONITOR)\b/ },
+    { lib: 'userenv', re: /\b(RegisterGPNotification|GetUserProfileDirectoryW)\b/ },
+    { lib: 'opengl32', re: /\b(wglGetProcAddress|wglCreateContext|glBegin)\b/ },
+    { lib: 'mfplat', re: /\b(MFStartup|MFShutdown|MFCreateAttributes)\b/ },
+    { lib: 'mf', re: /\b(MFCreateMediaSession|MFGetService)\b/ },
+    { lib: 'ksuser', re: /\b(KsCreatePin|KSDATAFORMAT_SUBTYPE_IEEE_FLOAT)\b/ },
+    { lib: 'bthprops', re: /\b(BluetoothFindFirstDevice|BluetoothGetDeviceInfo)\b/ },
+    { lib: 'wlanapi', re: /\b(WlanOpenHandle|WlanEnumInterfaces)\b/ },
+    { lib: 'windowsapp', re: /\b(RoGetActivationFactory|RoInitialize|WindowsCreateStringReference)\b/ }
+  ];
+
+  for (const rule of libRules) {
+    if (!already.has(rule.lib) && rule.re.test(code)) {
+      detected.add(rule.lib);
+    }
+  }
+
+  const out = [];
+  for (const lib of detected) {
+    if (fs.existsSync(path.join(sysLibDir, `lib${lib}.a`))) {
+      out.push(`-l${lib}`);
+    }
+  }
+  return out;
+}
+
 async function compileModInternal(modId, code, compilerOptions = '') {
   const compiler = findCompiler();
   if (!compiler) {
     return {
       ok: false,
       stderr: 'لم يتم العثور على المترجم — افتح الإعدادات واضغط على «تثبيت المترجم تلقائياً».'
+    };
+  }
+
+  const archMatches = Array.from((code || '').matchAll(/\/\/\s*@architecture\s+([^\r\n]+)/gi)).map((m) =>
+    m[1].trim().toLowerCase()
+  );
+  if (archMatches.length > 0 && !archMatches.some((a) => a === 'x86-64' || a === 'x86_64' || a === 'amd64' || a === 'all')) {
+    return {
+      ok: false,
+      dllPath: null,
+      compiler,
+      stderr: `هذا المود مخصص لبرامج 32-bit فقط (@architecture ${archMatches.join(', ')})، بينما محرك Omnilynx يدعم برامج 64-bit (x86_64) فقط.`
     };
   }
 
@@ -397,11 +532,9 @@ async function compileModInternal(modId, code, compilerOptions = '') {
     !code.includes('omnilynx_mod_iface.hpp');
 
   const resolvedOptions = compilerOptions || extractMetaField(code, 'compilerOptions', '');
-  const extraFlags = resolvedOptions
-    .split(/\s+/)
-    .filter((f) => f && f.startsWith('-') && f !== '-lwindowsapp');
+  const extraFlags = tokenizeCompilerOptions(resolvedOptions);
 
-  // Auto-detect Windows SDK cppwinrt include path if installed on the system
+  // Auto-detect Windows SDK cppwinrt include path as -idirafter so bundled headers take priority
   const winrtIncludeFlags = [];
   const kitsBase = 'C:\\Program Files (x86)\\Windows Kits\\10\\Include';
   if (fs.existsSync(kitsBase)) {
@@ -410,7 +543,7 @@ async function compileModInternal(modId, code, compilerOptions = '') {
       for (const v of vers) {
         const cppwinrt = path.join(kitsBase, v, 'cppwinrt');
         if (fs.existsSync(cppwinrt)) {
-          winrtIncludeFlags.push(`-I${cppwinrt}`);
+          winrtIncludeFlags.push('-idirafter', cppwinrt);
           break;
         }
       }
@@ -422,30 +555,7 @@ async function compileModInternal(modId, code, compilerOptions = '') {
   const hasCustomDllMain = /\bDllMain\s*\(/.test(code);
 
   const escapedIni = SETTINGS_INI.replace(/\\/g, '\\\\');
-  const args = [
-    '--target=x86_64-w64-windows-gnu',
-    '-std=c++20',
-    '-fexceptions',
-    '-D_WIN32_WINNT=0x0A00',
-    '-DWINVER=0x0A00',
-    '-DWINRT_LEAN_AND_MEAN',
-    '-DUNICODE',
-    '-D_UNICODE',
-    `-DWH_MOD_ID=L"${safeId}"`,
-    `-DWENDO_SETTINGS_INI=L"${escapedIni}"`,
-    ...(hasCustomDllMain ? ['-DWENDO_NO_DLLMAIN'] : []),
-    '-shared',
-    '-static',
-    '-static-libgcc',
-    '-static-libstdc++',
-    '-O2',
-    `-I${ENGINE_INCLUDE}`,
-    ...winrtIncludeFlags,
-    ...(needsSdkAutoInclude ? ['-include', path.join(ENGINE_INCLUDE, 'omnilynx_mod_sdk.hpp')] : []),
-    srcPath,
-    '-o',
-    versionedDllPath,
-    `-L${ENGINE_LIB}`,
+  const defaultLibs = [
     '-lminhook',
     '-lkernel32',
     '-luser32',
@@ -466,6 +576,44 @@ async function compileModInternal(modId, code, compilerOptions = '') {
     '-lwinhttp',
     '-ldxguid',
     '-luuid',
+    '-ld2d1',
+    '-ldwrite',
+    '-ld3d11',
+    '-ldcomp',
+    '-ldxgi',
+    '-lwinmm',
+    '-lgdiplus',
+    '-lmsimg32',
+    '-lwininet'
+  ];
+  const autoLibs = detectRequiredWindowsLibs(code, compiler, [...defaultLibs, ...extraFlags]);
+
+  const args = [
+    '--target=x86_64-w64-windows-gnu',
+    '-std=c++23',
+    '-fexceptions',
+    '-D_WIN32_WINNT=0x0A00',
+    '-DWINVER=0x0A00',
+    '-DWINRT_LEAN_AND_MEAN',
+    '-DUNICODE',
+    '-D_UNICODE',
+    `-DWH_MOD_ID=L"${safeId}"`,
+    `-DWENDO_SETTINGS_INI=L"${escapedIni}"`,
+    ...(hasCustomDllMain ? ['-DWENDO_NO_DLLMAIN'] : []),
+    '-shared',
+    '-static',
+    '-static-libgcc',
+    '-static-libstdc++',
+    '-O1',
+    `-I${ENGINE_INCLUDE}`,
+    ...winrtIncludeFlags,
+    ...(needsSdkAutoInclude ? ['-include', path.join(ENGINE_INCLUDE, 'omnilynx_mod_sdk.hpp')] : []),
+    srcPath,
+    '-o',
+    versionedDllPath,
+    `-L${ENGINE_LIB}`,
+    ...defaultLibs,
+    ...autoLibs,
     ...extraFlags
   ];
 
@@ -475,8 +623,14 @@ async function compileModInternal(modId, code, compilerOptions = '') {
     finalDllPath = versionedDllPath;
     state.mods[safeId] = { ...(state.mods[safeId] || {}), dllPath: finalDllPath };
     writeJsonSafe(STATE_FILE, state);
+    recordModDiag(safeId, 'COMPILED', true);
   } else {
     try { if (fs.existsSync(versionedDllPath)) fs.unlinkSync(versionedDllPath); } catch {}
+    let diagErr = (res.stderr || res.stdout || 'Compile failed');
+    if (diagErr.includes('winrt/Microsoft.UI.') || diagErr.includes('wil/')) {
+      diagErr = `[Missing External SDK: Windows App SDK / WIL headers not installed] ${diagErr}`;
+    }
+    recordModDiag(safeId, 'COMPILE_ERROR', false, diagErr.slice(0, 600));
   }
 
   return {
@@ -514,6 +668,10 @@ async function translateTextCached(text, targetLang = 'ar') {
       translated = translated.replace(`__IMG_${idx}__`, imgTag);
     });
 
+    if (translationCache.size >= 200) {
+      const oldest = translationCache.keys().next().value;
+      if (oldest) translationCache.delete(oldest);
+    }
     translationCache.set(key, translated);
     return translated;
   } catch {
@@ -522,9 +680,16 @@ async function translateTextCached(text, targetLang = 'ar') {
 }
 
 function createWindow() {
+  const resIcoPath = path.join(RESOURCES_DIR, 'omnilynx-logo.ico');
   const icoPath = path.join(ROOT_DIR, 'public', 'omnilynx-logo.ico');
   const pngPath = path.join(ROOT_DIR, 'public', 'omnilynx-logo.png');
-  const iconPath = fs.existsSync(icoPath) ? icoPath : fs.existsSync(pngPath) ? pngPath : undefined;
+  const iconPath = fs.existsSync(resIcoPath)
+    ? resIcoPath
+    : fs.existsSync(icoPath)
+      ? icoPath
+      : fs.existsSync(pngPath)
+        ? pngPath
+        : undefined;
   const win = new BrowserWindow({
     width: 1360,
     height: 860,
@@ -546,6 +711,10 @@ function createWindow() {
     }
   });
 
+  win.on('minimize', () => {
+    win.webContents.session.clearCache().catch(() => {});
+  });
+
   if (isDev && process.env.VITE_DEV_SERVER_URL) {
     win.loadURL(process.env.VITE_DEV_SERVER_URL);
   } else if (isDev && !fs.existsSync(path.join(ROOT_DIR, 'dist', 'index.html'))) {
@@ -556,11 +725,40 @@ function createWindow() {
 }
 
 app.setAppUserModelId('com.omnilynx.studio');
+app.commandLine.appendSwitch('js-flags', '--max-old-space-size=256');
+app.commandLine.appendSwitch('disk-cache-size', '33554432');
+app.commandLine.appendSwitch('media-cache-size', '16777216');
+app.commandLine.appendSwitch('renderer-process-limit', '1');
+
+function extractMetadataHeaderForParser(rawCode) {
+  const blocks = [];
+  for (const tag of ['WindhawkMod', 'WindhawkModReadme', 'WindhawkModSettings']) {
+    const re = new RegExp(`//\\s*==${tag}==[\\s\\S]*?//\\s*==/${tag}==`);
+    const m = rawCode.match(re);
+    if (m) blocks.push(m[0]);
+  }
+  return blocks.length > 0 ? blocks.join('\n\n') : rawCode.slice(0, 16384);
+}
 
 app.whenReady().then(() => {
   ensureDirs();
 
-  // IPC: List installed Omnilynx mods from C:\Omnilynx\Mods
+  protocol.handle('omnilynx-cache', (request) => {
+    try {
+      const u = new URL(request.url);
+      const rel = decodeURIComponent(u.pathname || '').replace(/^\/+/, '');
+      const cacheBase = path.join(process.env.LOCALAPPDATA || app.getPath('userData'), 'Omnilynx', 'cache');
+      const target = path.resolve(path.join(cacheBase, u.hostname, rel));
+      if (!target.startsWith(path.resolve(cacheBase)) || !fs.existsSync(target)) {
+        return new Response('Not found', { status: 404 });
+      }
+      return net.fetch(pathToFileURL(target).toString());
+    } catch {
+      return new Response('Bad request', { status: 400 });
+    }
+  });
+
+  // IPC: List installed Omnilynx mods from MODS_SOURCE_DIR
   ipcMain.handle('mods:listInstalled', async () => {
     const state = readJsonSafe(STATE_FILE, { mods: {} });
     const mods = [];
@@ -570,10 +768,13 @@ app.whenReady().then(() => {
       .readdirSync(MODS_SOURCE_DIR)
       .filter((f) => f.endsWith('.omni.cpp') || f.endsWith('.wh.cpp') || f.endsWith('.cpp'));
 
+    const MAX_INLINE_CODE_BYTES = 8 * 1024;
     for (const file of files) {
       const fullPath = path.join(MODS_SOURCE_DIR, file);
       const modId = stripModExt(file);
-      const code = fs.readFileSync(fullPath, 'utf8');
+      const stat = fs.statSync(fullPath);
+      const rawCode = fs.readFileSync(fullPath, 'utf8');
+      const codeLazy = rawCode.length > MAX_INLINE_CODE_BYTES;
       const compiledDll = getModActiveDllPath(modId, state);
       const localState = state.mods[modId] || {};
 
@@ -582,15 +783,25 @@ app.whenReady().then(() => {
         fileName: file,
         filePath: fullPath,
         origin: 'omnilynx',
-        code,
+        code: codeLazy ? extractMetadataHeaderForParser(rawCode) : rawCode,
+        codeLazy,
+        sizeBytes: stat.size,
         compiled: fs.existsSync(compiledDll),
         dllPath: compiledDll,
         enabled: Boolean(localState.enabled),
-        settings: localState.settings || {}
+        settings: localState.settings || {},
+        diag: modDiagnostics.get(modId) || null
       });
     }
 
     return mods;
+  });
+
+  ipcMain.handle('mods:getSource', async (_, modId) => {
+    const safeId = String(modId || '').replace(/[^a-zA-Z0-9_-]/g, '-').toLowerCase();
+    const filePath = findModSourceFile(safeId);
+    if (!filePath || !fs.existsSync(filePath)) return { ok: false, code: '' };
+    return { ok: true, code: fs.readFileSync(filePath, 'utf8') };
   });
 
   ipcMain.handle('mods:saveSource', async (_, { id, code }) => {
@@ -607,13 +818,9 @@ app.whenReady().then(() => {
     const dllPath = getModActiveDllPath(modId, state);
 
     await stopToolModHost(modId);
-    if (filePath && fs.existsSync(ENGINE_BIN)) {
+    if (fs.existsSync(ENGINE_BIN)) {
       try {
-        const code = fs.readFileSync(filePath, 'utf8');
-        const targets = extractTargetsFromCode(code);
-        for (const target of targets) {
-          await runExecFile(ENGINE_BIN, ['eject', target, path.basename(dllPath)]);
-        }
+        await runExecFile(ENGINE_BIN, ['eject-all', modId]);
       } catch {
         // best-effort eject
       }
@@ -651,11 +858,15 @@ app.whenReady().then(() => {
     return '0';
   }
 
-  ipcMain.handle('mods:toggle', async (_, { id, enabled, code, compilerOptions }) => {
-    const state = readJsonSafe(STATE_FILE, { mods: {} });
-    const safeId = id.replace(/[^a-zA-Z0-9_-]/g, '-').toLowerCase();
+  ipcMain.handle('mods:toggle', async (_, payload) => {
+    const safeId = String(payload?.id || '').replace(/[^a-zA-Z0-9_-]/g, '-').toLowerCase();
+    return withModLock(safeId, async () => {
+      const { enabled, code, compilerOptions } = payload;
+      const state = readJsonSafe(STATE_FILE, { mods: {} });
     const srcPath = findModSourceFile(safeId) || path.join(MODS_SOURCE_DIR, `${safeId}.omni.cpp`);
-    const resolvedCode = (code && code.trim()) ? code : (fs.existsSync(srcPath) ? fs.readFileSync(srcPath, 'utf8') : '');
+    const resolvedCode = fs.existsSync(srcPath)
+      ? fs.readFileSync(srcPath, 'utf8')
+      : (code && code.trim() ? code : '');
     let dllPath = getModActiveDllPath(safeId, state);
     const { includes: targets, hasToolMod } = extractTargetRulesFromCode(resolvedCode);
 
@@ -687,12 +898,15 @@ app.whenReady().then(() => {
       if (!appliedAny && !waitingForTarget && enabled) {
         const errMsg = `Failed to apply ${safeId} to ${targets.join(', ')}: ${lastErr}`;
         appendErrorLog('mods:toggle(external)', errMsg);
+        recordModDiag(safeId, 'APPLY_ERROR', false, errMsg);
         dialog.showErrorBox('Omnilynx Execution Error', `${errMsg}\n\nLog: ${getErrorLogPath()}`);
         return { ok: false, enabled: false, message: errMsg };
       }
 
       state.mods[safeId] = { ...(state.mods[safeId] || {}), enabled: Boolean(enabled) };
       writeJsonSafe(STATE_FILE, state);
+      recordModDiag(safeId, enabled ? (appliedAny ? 'ACTIVE' : 'WAITING') : 'DISABLED', true);
+      syncWatcherState();
       return {
         ok: true,
         enabled: Boolean(enabled),
@@ -769,6 +983,7 @@ app.whenReady().then(() => {
       if (!injectedAny && !waitingForTarget) {
         const errMsg = `Failed to inject ${safeId} into ${targets.join(', ')}: ${lastErr} (Win32=${lastWin32Err})`;
         appendErrorLog('mods:toggle', errMsg);
+        recordModDiag(safeId, 'INJECT_ERROR', false, errMsg);
         dialog.showErrorBox('Omnilynx Execution Error', `${errMsg}\n\nLog: ${getErrorLogPath()}`);
         return {
           ok: false,
@@ -779,6 +994,8 @@ app.whenReady().then(() => {
 
       state.mods[safeId] = { ...(state.mods[safeId] || {}), enabled: true, dllPath: activeDllPath };
       writeJsonSafe(STATE_FILE, state);
+      recordModDiag(safeId, injectedAny ? 'ACTIVE' : 'WAITING', true, '', totalHooksCreated);
+      syncWatcherState();
 
       return {
         ok: true,
@@ -794,17 +1011,19 @@ app.whenReady().then(() => {
       if (hasToolMod) {
         await stopToolModHost(safeId);
       }
-      for (const target of targets) {
-        await runExecFile(ENGINE_BIN, ['eject', target, path.basename(dllPath)]);
-      }
+      injectedPidsByMod.delete(safeId);
+      await runExecFile(ENGINE_BIN, ['eject-all', safeId]);
       state.mods[safeId] = { ...(state.mods[safeId] || {}), enabled: false };
       writeJsonSafe(STATE_FILE, state);
+      recordModDiag(safeId, 'DISABLED', true);
+      syncWatcherState();
       return {
         ok: true,
         enabled: false,
         message: `Disabled & ejected from ${targets.join(', ')}`
       };
     }
+    });
   });
 
   ipcMain.handle('mods:saveSettings', async (_, { id, settings, code }) => {
@@ -815,7 +1034,9 @@ app.whenReady().then(() => {
     writeSettingsIni(state, settings);
 
     if (state.mods[safeId]?.enabled) {
-      const { includes: targets, hasToolMod } = extractTargetRulesFromCode(code || '');
+      const srcPath = findModSourceFile(safeId);
+      const resolvedCode = (srcPath && fs.existsSync(srcPath)) ? fs.readFileSync(srcPath, 'utf8') : (code || '');
+      const { includes: targets, hasToolMod } = extractTargetRulesFromCode(resolvedCode);
       if (EXTERNAL_MOD_IDS.has(safeId)) {
         const paramVal = extractFirstNumericSetting(settings);
         for (const target of targets) {
@@ -823,8 +1044,8 @@ app.whenReady().then(() => {
         }
       } else {
         let dllPath = getModActiveDllPath(safeId, state);
-        if (!fs.existsSync(dllPath) && code) {
-          const comp = await compileModInternal(safeId, code, '');
+        if (!fs.existsSync(dllPath) && resolvedCode) {
+          const comp = await compileModInternal(safeId, resolvedCode, '');
           if (comp.ok && comp.dllPath) dllPath = comp.dllPath;
         }
         if (fs.existsSync(dllPath)) {
@@ -957,17 +1178,29 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('engine:info', async () => ({
-    compilerPath: findCompiler(),
-    injectorPath: fs.existsSync(ENGINE_BIN) ? ENGINE_BIN : null,
-    installDir: INSTALL_DIR,
-    resourcesDir: RESOURCES_DIR,
-    dataDir: DATA_DIR,
-    modsDir: MODS_SOURCE_DIR,
-    compiledDir: MODS_COMPILED_DIR,
-    configDir: CONFIG_DIR,
-    compilerDir: COMPILER_DIR
-  }));
+  ipcMain.handle('engine:info', async () => {
+    const release = os.release();
+    const parts = release.split('.');
+    const build = Number(parts[2] || 0);
+    const isWin11 = build >= 22000;
+    const osKey = isWin11 ? 'win11' : 'win10';
+    const osLabel = isWin11 ? `Windows 11 (Build ${build})` : `Windows 10 (Build ${build || release})`;
+
+    return {
+      compilerPath: findCompiler(),
+      injectorPath: fs.existsSync(ENGINE_BIN) ? ENGINE_BIN : null,
+      installDir: INSTALL_DIR,
+      resourcesDir: RESOURCES_DIR,
+      dataDir: DATA_DIR,
+      modsDir: MODS_SOURCE_DIR,
+      compiledDir: MODS_COMPILED_DIR,
+      configDir: CONFIG_DIR,
+      compilerDir: COMPILER_DIR,
+      osKey,
+      osBuild: build,
+      osLabel
+    };
+  });
 
   // IPC: Explore Store (GitHub — prefers verified standalone omnilynx-store.json)
   ipcMain.handle('store:fetchIndex', async (_, customRepo) => {
@@ -1008,8 +1241,7 @@ app.whenReady().then(() => {
 
       const localFile = path.join(cacheDir, `${safeId}${ext}`);
       if (fs.existsSync(localFile)) {
-        const content = fs.readFileSync(localFile);
-        return { ok: true, dataUrl: `data:${mime};base64,${content.toString('base64')}` };
+        return { ok: true, dataUrl: `omnilynx-cache://previews/${safeId}${ext}` };
       }
 
       const buf = await new Promise((resolve, reject) => {
@@ -1033,7 +1265,7 @@ app.whenReady().then(() => {
       });
 
       fs.writeFileSync(localFile, buf);
-      return { ok: true, dataUrl: `data:${mime};base64,${buf.toString('base64')}` };
+      return { ok: true, dataUrl: `omnilynx-cache://previews/${safeId}${ext}` };
     } catch {
       return { ok: false };
     }
@@ -1104,48 +1336,27 @@ app.whenReady().then(() => {
     return await translateTextCached(text, targetLang || 'ar');
   });
 
-  // IPC: Windows Quick Tweaks (direct HKCU registry + Explorer broadcast)
+  // IPC: Windows Quick Tweaks (native Win32 registry + broadcast via wendo_injector.exe, zero PowerShell spawn)
   ipcMain.handle('tweaks:getAll', async () => {
-    const ps = `
-      $adv = Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced' -ErrorAction SilentlyContinue
-      $pers = Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize' -ErrorAction SilentlyContinue
-      @{
-        taskbarCenter = ($adv.TaskbarAl -ne 0)
-        darkMode = ($pers.AppsUseLightTheme -eq 0)
-        transparency = ($pers.EnableTransparency -eq 1)
-        clockSeconds = ($adv.ShowSecondsInSystemClock -eq 1)
-        fileExtensions = ($adv.HideFileExt -eq 0)
-        compactMode = ($adv.UseCompactMode -eq 1)
-      } | ConvertTo-Json
-    `;
-    const res = await runExecFile('powershell.exe', ['-NoProfile', '-Command', ps]);
-    try {
-      return JSON.parse(res.stdout);
-    } catch {
-      return {};
+    if (fs.existsSync(ENGINE_BIN)) {
+      const res = await runExecFile(ENGINE_BIN, ['tweaks-get']);
+      try {
+        return JSON.parse(res.stdout);
+      } catch {
+        return {};
+      }
     }
+    return {};
   });
 
   ipcMain.handle('tweaks:apply', async (_, { key, value }) => {
-    const commands = {
-      taskbarCenter: `Set-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced' -Name 'TaskbarAl' -Value ${value ? 1 : 0} -Type DWord`,
-      darkMode: `Set-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize' -Name 'AppsUseLightTheme' -Value ${value ? 0 : 1} -Type DWord; Set-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize' -Name 'SystemUsesLightTheme' -Value ${value ? 0 : 1} -Type DWord`,
-      transparency: `Set-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize' -Name 'EnableTransparency' -Value ${value ? 1 : 0} -Type DWord`,
-      clockSeconds: `Set-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced' -Name 'ShowSecondsInSystemClock' -Value ${value ? 1 : 0} -Type DWord`,
-      fileExtensions: `Set-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced' -Name 'HideFileExt' -Value ${value ? 0 : 1} -Type DWord`,
-      compactMode: `Set-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced' -Name 'UseCompactMode' -Value ${value ? 1 : 0} -Type DWord`
-    };
-    const cmd = commands[key];
-    if (!cmd) return { ok: false, error: 'Unknown tweak' };
-
-    const broadcast = `
-      ${cmd}
-      Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class Win32 { [DllImport("user32.dll", SetLastError=true, CharSet=CharSet.Auto)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult); }'
-      $r = [UIntPtr]::Zero
-      [Win32]::SendMessageTimeout([IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, 'ImmersiveColorSet', 2, 1000, [ref]$r) | Out-Null
-    `;
-    const res = await runExecFile('powershell.exe', ['-NoProfile', '-Command', broadcast]);
-    return { ok: res.ok, message: res.ok ? 'Applied to Windows immediately!' : res.stderr };
+    if (!fs.existsSync(ENGINE_BIN)) return { ok: false, error: 'Native engine missing' };
+    const res = await runExecFile(ENGINE_BIN, ['tweaks-set', String(key || ''), value ? '1' : '0']);
+    try {
+      return JSON.parse(res.stdout);
+    } catch {
+      return { ok: res.ok, message: res.ok ? 'Applied to Windows immediately!' : res.stderr };
+    }
   });
 
   // IPC: Config & Utilities
@@ -1177,19 +1388,23 @@ app.whenReady().then(() => {
 
   createWindow();
 
-  // Lightweight auto-injector: only injects NEW target PIDs (zero repeated spawns / zero lag)
+  // Adaptive on-demand background watcher: only runs when >= 1 installed mod is enabled
   const injectedPidsByMod = new Map();
+  let watcherTimer = null;
   let watcherBusy = false;
-  setInterval(async () => {
+  let watcherPollMs = 10000;
+
+  async function runWatcherTick() {
     if (watcherBusy || !fs.existsSync(ENGINE_BIN)) return;
     watcherBusy = true;
     try {
       const state = readJsonSafe(STATE_FILE, { mods: {} });
       const enabledIds = Object.entries(state.mods || {})
-        .filter(([, v]) => v && v.enabled)
+        .filter(([k, v]) => v && v.enabled && findModSourceFile(k))
         .map(([k]) => k);
       if (enabledIds.length === 0) {
         injectedPidsByMod.clear();
+        stopWatcher();
         return;
       }
 
@@ -1228,23 +1443,38 @@ app.whenReady().then(() => {
           startToolModHost(modId, dllPath);
         }
         const targetSet = new Set(includes.map((t) => t.toLowerCase()));
+        const appliedExtTargetsThisTick = new Set();
         for (const proc of processes) {
           const procName = String(proc.name || '').toLowerCase();
           if (proc.pid > 4 && targetSet.has(procName) && !excludes.has(procName) && !seen.has(proc.pid)) {
             if (isExt) {
-              const paramVal = extractFirstNumericSetting(state.mods[modId]?.settings);
-              const res = await runExecFile(ENGINE_BIN, ['apply', modId, procName, 'on', paramVal]);
-              try {
-                const p = JSON.parse(res.stdout);
-                if (p.ok) seen.add(proc.pid);
-              } catch {
-                // ignore
+              if (!appliedExtTargetsThisTick.has(procName)) {
+                appliedExtTargetsThisTick.add(procName);
+                const paramVal = extractFirstNumericSetting(state.mods[modId]?.settings);
+                const res = await runExecFile(ENGINE_BIN, ['apply', modId, procName, 'on', paramVal]);
+                try {
+                  const p = JSON.parse(res.stdout);
+                  if (p.ok) {
+                    seen.add(proc.pid);
+                    recordModDiag(modId, 'ACTIVE', true);
+                  }
+                } catch {
+                  // ignore
+                }
+              } else {
+                seen.add(proc.pid);
               }
             } else {
               const res = await runExecFile(ENGINE_BIN, ['inject', String(proc.pid), dllPath]);
               try {
                 const p = JSON.parse(res.stdout);
-                if (p.ok) seen.add(proc.pid);
+                if (p.ok) {
+                  seen.add(proc.pid);
+                  recordModDiag(modId, 'ACTIVE', true, '', p.hooksCreated || 0);
+                } else if (p.error && p.error !== 'Target process not found') {
+                  seen.add(proc.pid);
+                  recordModDiag(modId, 'INJECT_ERROR', false, p.error);
+                }
               } catch {
                 // ignore
               }
@@ -1257,7 +1487,96 @@ app.whenReady().then(() => {
     } finally {
       watcherBusy = false;
     }
-  }, 4000);
+  }
+
+  function stopWatcher() {
+    if (watcherTimer) {
+      clearInterval(watcherTimer);
+      watcherTimer = null;
+    }
+  }
+
+  function syncWatcherState() {
+    const state = readJsonSafe(STATE_FILE, { mods: {} });
+    const hasEnabledInstalled = Object.entries(state.mods || {}).some(
+      ([k, v]) => v && v.enabled && findModSourceFile(k)
+    );
+    if (hasEnabledInstalled && !watcherTimer) {
+      watcherTimer = setInterval(runWatcherTick, watcherPollMs);
+    } else if (!hasEnabledInstalled && watcherTimer) {
+      stopWatcher();
+    }
+  }
+
+  // Query hardware profile once to adapt background poll interval
+  if (fs.existsSync(ENGINE_BIN)) {
+    runExecFile(ENGINE_BIN, ['sysinfo']).then((res) => {
+      try {
+        const info = JSON.parse(res.stdout);
+        if (info.ok && typeof info.backgroundPollMs === 'number' && info.backgroundPollMs >= 5000) {
+          watcherPollMs = info.backgroundPollMs;
+        }
+      } catch {}
+      syncWatcherState();
+    });
+  }
+
+  // IPC: Live Diagnostics & Telemetry
+  ipcMain.handle('diagnostics:getReport', async () => {
+    const appMetrics = app.getAppMetrics().map((m) => ({
+      pid: m.pid,
+      type: m.type,
+      workingSetMB: Math.round((m.memory?.workingSetSize || 0) / 1024 * 10) / 10,
+      privateMB: Math.round((m.memory?.privateBytes || 0) / 1024 * 10) / 10,
+      cpuPercent: Math.round((m.cpu?.percentCPUUsage || 0) * 10) / 10
+    }));
+    const totalAppRamMB = Math.round(appMetrics.reduce((s, m) => s + m.workingSetMB, 0) * 10) / 10;
+    const totalAppCpuPct = Math.round(appMetrics.reduce((s, m) => s + m.cpuPercent, 0) * 10) / 10;
+
+    let nativeDiag = { ok: false, loadedMods: [] };
+    if (fs.existsSync(ENGINE_BIN)) {
+      const res = await runExecFile(ENGINE_BIN, ['diag', MODS_COMPILED_DIR]);
+      try {
+        nativeDiag = JSON.parse(res.stdout);
+      } catch {}
+    }
+
+    const state = readJsonSafe(STATE_FILE, { mods: {} });
+    const modStates = {};
+    for (const [id, data] of Object.entries(state.mods || {})) {
+      if (findModSourceFile(id)) {
+        modStates[id] = {
+          enabled: Boolean(data?.enabled),
+          dllPath: data?.dllPath || null,
+          diag: modDiagnostics.get(id) || null
+        };
+      }
+    }
+
+    return {
+      timestamp: new Date().toISOString(),
+      appMetrics,
+      totalAppRamMB,
+      totalAppCpuPct,
+      system: {
+        totalRamMB: nativeDiag.totalRamMB || 0,
+        availRamMB: nativeDiag.availRamMB || 0,
+        memLoadPct: nativeDiag.memLoadPct || 0
+      },
+      loadedDlls: nativeDiag.loadedMods || [],
+      toolHosts: [...runningToolMods.keys()],
+      watcherActive: Boolean(watcherTimer),
+      watcherPollMs,
+      modStates
+    };
+  });
+
+  app.on('before-quit', () => {
+    stopWatcher();
+    for (const modId of [...runningToolMods.keys()]) {
+      stopToolModHost(modId);
+    }
+  });
 });
 
 app.on('window-all-closed', () => {

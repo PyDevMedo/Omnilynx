@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, Suspense, lazy } from 'react';
+import React, { useState, useEffect, useMemo, useRef, Suspense, lazy } from 'react';
 import {
   LayoutGrid,
   Compass,
@@ -77,12 +77,12 @@ const I18N = {
       { text: '«الجودة ليست فعلاً عابراً، بل عادة تتجلى في كل زر، وكل حركة، وكل تفصيلة.» 🚀', author: '— أرسطو (بتصرف)' }
     ],
     tweaksList: [
-      { key: 'darkMode', title: '🌙 الوضع الليلي للويندوز', desc: 'تبديل النظام والبرامج بين الوضع الليلي والنهاري فوراً.' },
-      { key: 'transparency', title: '💎 تأثيرات الشفافية والزجاج', desc: 'تفعيل خامات Mica وAcrylic عبر واجهات الويندوز.' },
-      { key: 'taskbarCenter', title: '🎯 توسيط أيقونات شريط المهام', desc: 'محاذاة أيقونات شريط المهام في المنتصف أو اليسار.' },
-      { key: 'clockSeconds', title: '🕒 إظهار الثواني في الساعة', desc: 'عرض الثواني في ساعة شريط المهام لنظام ويندوز 11.' },
-      { key: 'fileExtensions', title: '📂 إظهار امتدادات الملفات', desc: 'إظهار امتدادات الملفات (.exe, .cpp, .png) دائماً.' },
-      { key: 'compactMode', title: '📐 الوضع المضغوط للمستكشف', desc: 'تقليل المسافات بين العناصر في File Explorer.' }
+      { key: 'darkMode', osSupport: 'both', title: '🌙 الوضع الليلي للويندوز', desc: 'تبديل النظام والبرامج بين الوضع الليلي والنهاري فوراً.' },
+      { key: 'transparency', osSupport: 'both', title: '💎 تأثيرات الشفافية والزجاج', desc: 'تفعيل خامات Mica وAcrylic عبر واجهات الويندوز.' },
+      { key: 'taskbarCenter', osSupport: 'win11', title: '🎯 توسيط أيقونات شريط المهام', desc: 'محاذاة أيقونات شريط المهام في المنتصف أو اليسار (ويندوز 11).' },
+      { key: 'clockSeconds', osSupport: 'both', title: '🕒 إظهار الثواني في الساعة', desc: 'عرض الثواني في ساعة شريط المهام.' },
+      { key: 'fileExtensions', osSupport: 'both', title: '📂 إظهار امتدادات الملفات', desc: 'إظهار امتدادات الملفات (.exe, .cpp, .png) دائماً.' },
+      { key: 'compactMode', osSupport: 'win11', title: '📐 الوضع المضغوط للمستكشف', desc: 'تقليل المسافات بين العناصر في مستكشف ملفات ويندوز 11.' }
     ]
   },
   en: {
@@ -125,12 +125,12 @@ const I18N = {
       { text: '“Quality is not an act, it is a habit reflected in every button, motion, and detail.” 🚀', author: '— Aristotle' }
     ],
     tweaksList: [
-      { key: 'darkMode', title: '🌙 Windows Dark Mode', desc: 'Switch Windows & Apps between Dark and Light theme immediately.' },
-      { key: 'transparency', title: '💎 Transparency & Mica', desc: 'Enable glass, Acrylic, and Mica transparency across Windows.' },
-      { key: 'taskbarCenter', title: '🎯 Center Taskbar Icons', desc: 'Align taskbar icons to Center (ON) or Left (OFF).' },
-      { key: 'clockSeconds', title: '🕒 Show Clock Seconds', desc: 'Display seconds in the Windows 11 system tray clock.' },
-      { key: 'fileExtensions', title: '📂 Show File Extensions', desc: 'Always show file extensions (.exe, .cpp, .png) in Explorer.' },
-      { key: 'compactMode', title: '📐 Compact File Explorer', desc: 'Reduce spacing between items in Windows 11 File Explorer.' }
+      { key: 'darkMode', osSupport: 'both', title: '🌙 Windows Dark Mode', desc: 'Switch Windows & Apps between Dark and Light theme immediately.' },
+      { key: 'transparency', osSupport: 'both', title: '💎 Transparency & Mica', desc: 'Enable glass, Acrylic, and Mica transparency across Windows.' },
+      { key: 'taskbarCenter', osSupport: 'win11', title: '🎯 Center Taskbar Icons', desc: 'Align taskbar icons to Center (ON) or Left (OFF) on Windows 11.' },
+      { key: 'clockSeconds', osSupport: 'both', title: '🕒 Show Clock Seconds', desc: 'Display seconds in the Windows system tray clock.' },
+      { key: 'fileExtensions', osSupport: 'both', title: '📂 Show File Extensions', desc: 'Always show file extensions (.exe, .cpp, .png) in Explorer.' },
+      { key: 'compactMode', osSupport: 'win11', title: '📐 Compact File Explorer', desc: 'Reduce spacing between items in Windows 11 File Explorer.' }
     ]
   }
 };
@@ -142,6 +142,9 @@ export default function App() {
   const [mods, setMods] = useState([]);
   const [search, setSearch] = useState('');
   const [category, setCategory] = useState('All');
+  const [osFilter, setOsFilter] = useState('all');
+  const [tweaksOsFilter, setTweaksOsFilter] = useState('all');
+  const [storeOsFilter, setStoreOsFilter] = useState('all');
   const [engineInfo, setEngineInfo] = useState({});
   const [appConfig, setAppConfig] = useState({ modsRepo: 'PyDevMedo/Omnilynx' });
   const [dragOver, setDragOver] = useState(false);
@@ -154,7 +157,7 @@ export default function App() {
   const [storeLoading, setStoreLoading] = useState(false);
   const [storeError, setStoreError] = useState('');
   const [storeSearch, setStoreSearch] = useState('');
-  const [storeLimit, setStoreLimit] = useState(60);
+  const [storeLimit, setStoreLimit] = useState(24);
   const [installingId, setInstallingId] = useState(null);
   const [shareLinkInput, setShareLinkInput] = useState('');
   const [storeMetaCache, setStoreMetaCache] = useState({});
@@ -163,6 +166,9 @@ export default function App() {
 
   const [toast, setToast] = useState('');
   const [errorBanner, setErrorBanner] = useState('');
+  const [diagReport, setDiagReport] = useState(null);
+  const [diagLoading, setDiagLoading] = useState(false);
+  const toastTimerRef = useRef(null);
 
   const t = I18N[lang];
 
@@ -174,7 +180,8 @@ export default function App() {
   const showToast = (msg, isError = false) => {
     if (isError) setErrorBanner(msg);
     setToast(msg);
-    setTimeout(() => setToast(''), 4000);
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => setToast(''), 4000);
   };
 
   const loadInstalled = async () => {
@@ -209,6 +216,7 @@ export default function App() {
             version: item.version || '1.0.0',
             author: item.author || 'Omnilynx',
             category: item.category || 'System',
+            osSupport: item.osSupport || 'both',
             previewImg: item.previewImg || null
           };
         }
@@ -226,24 +234,68 @@ export default function App() {
     setTweaks((await window.wendoAPI.getTweaks()) || {});
   };
 
+  const loadDiagnostics = async () => {
+    if (!window.wendoAPI?.getDiagnostics) return;
+    setDiagLoading(true);
+    try {
+      setDiagReport(await window.wendoAPI.getDiagnostics());
+    } finally {
+      setDiagLoading(false);
+    }
+  };
+
   useEffect(() => {
     if (page === 'explore' && storeMods.length === 0) loadStore();
     if (page === 'tweaks') loadTweaks();
+    if (page === 'settings') loadDiagnostics();
   }, [page]);
 
   const filteredMods = useMemo(() => {
     return mods.filter((m) => {
       const matchCat = category === 'All' || m.parsed.category === category;
+      const osTag = m.parsed.osSupport || 'both';
+      const matchOs = osFilter === 'all' || osTag === osFilter || osTag === 'both';
       const q = search.toLowerCase();
       return (
         matchCat &&
+        matchOs &&
         (!q ||
           m.parsed.meta.name.toLowerCase().includes(q) ||
           m.parsed.meta.description.toLowerCase().includes(q) ||
           m.id.toLowerCase().includes(q))
       );
     });
-  }, [mods, category, search]);
+  }, [mods, category, osFilter, search]);
+
+  const osFilterOptions = useMemo(
+    () => [
+      { key: 'all', label: lang === 'ar' ? 'الكل' : 'All' },
+      { key: 'win11', label: lang === 'ar' ? '🪟 ويندوز 11' : '🪟 Win 11' },
+      { key: 'win10', label: lang === 'ar' ? '🖥️ ويندوز 10' : '🖥️ Win 10' }
+    ],
+    [lang]
+  );
+
+  const renderOsBadge = (osSupport = 'both') => {
+    if (osSupport === 'win11') {
+      return <span className="badge badge-sky">{lang === 'ar' ? '🪟 ويندوز 11' : '🪟 Win 11'}</span>;
+    }
+    if (osSupport === 'win10') {
+      return <span className="badge badge-amber">{lang === 'ar' ? '🖥️ ويندوز 10' : '🖥️ Win 10'}</span>;
+    }
+    return <span className="badge badge-emerald">{lang === 'ar' ? '🔄 10 & 11' : '🔄 Win 10 & 11'}</span>;
+  };
+
+  const renderOsMismatchBadge = (osSupport = 'both') => {
+    if (!engineInfo.osKey || osSupport === 'both' || osSupport === engineInfo.osKey) return null;
+    return (
+      <span className="badge badge-amber" title={lang === 'ar' ? 'قد لا يعمل على نسخة الويندوز الحالية' : 'May not be compatible with current Windows version'}>
+        {osSupport === 'win11'
+          ? lang === 'ar' ? '⚠️ مخصص لويندوز 11' : '⚠️ Win 11 Only'
+          : lang === 'ar' ? '⚠️ مخصص لويندوز 10' : '⚠️ Win 10 Only'}
+      </span>
+    );
+  };
 
   const activeCount = useMemo(() => mods.filter((m) => m.enabled).length, [mods]);
   const installedIds = useMemo(() => new Set(mods.map((m) => m.id)), [mods]);
@@ -258,15 +310,17 @@ export default function App() {
   const filteredStore = useMemo(() => {
     const q = storeSearch.toLowerCase();
     return storeMods.filter((m) => {
-      if (!q) return true;
       const meta = storeMetaCache[m.id];
+      const osTag = meta?.osSupport || m.osSupport || 'both';
+      if (storeOsFilter !== 'all' && osTag !== storeOsFilter && osTag !== 'both') return false;
+      if (!q) return true;
       return (
         m.id.toLowerCase().includes(q) ||
         (meta?.name && meta.name.toLowerCase().includes(q)) ||
         (meta?.desc && meta.desc.toLowerCase().includes(q))
       );
     });
-  }, [storeMods, storeSearch, storeMetaCache]);
+  }, [storeMods, storeSearch, storeMetaCache, storeOsFilter]);
 
   // Lazy-fetch metadata & thumbnail images for all visible Store cards in parallel batches
   useEffect(() => {
@@ -276,7 +330,7 @@ export default function App() {
     if (visible.length === 0) return;
 
     (async () => {
-      const BATCH_SIZE = 8;
+      const BATCH_SIZE = 4;
       for (let i = 0; i < visible.length; i += BATCH_SIZE) {
         if (cancelled) break;
         const batch = visible.slice(i, i + BATCH_SIZE);
@@ -293,6 +347,7 @@ export default function App() {
                   version: parsed.meta.version || '1.0.0',
                   author: parsed.meta.author || 'Omnilynx',
                   category: parsed.category,
+                  osSupport: parsed.osSupport || item.osSupport || 'both',
                   previewImg: extractPreviewImage(parsed.readme || '')
                 }
               };
@@ -327,7 +382,6 @@ export default function App() {
       id: mod.id,
       enabled: next,
       origin: mod.origin,
-      code: mod.code,
       compilerOptions: mod.parsed.meta.compilerOptions
     });
     if (res.ok === false) {
@@ -356,7 +410,6 @@ export default function App() {
           id: m.id,
           enabled: true,
           origin: m.origin,
-          code: m.code,
           compilerOptions: m.parsed.meta.compilerOptions
         });
         if (res?.ok === false) failed++;
@@ -378,7 +431,6 @@ export default function App() {
           id: m.id,
           enabled: false,
           origin: m.origin,
-          code: m.code,
           compilerOptions: m.parsed.meta.compilerOptions
         });
         if (res?.ok === false) failed++;
@@ -489,10 +541,24 @@ export default function App() {
     await loadInstalled();
   };
 
+  const openEditorForMod = async (mod) => {
+    let fullCode = mod.code || '';
+    if (mod.codeLazy && window.wendoAPI?.getModSource) {
+      const res = await window.wendoAPI.getModSource(mod.id);
+      if (res?.ok && res.code) fullCode = res.code;
+    }
+    setEditorState({ id: mod.id, code: fullCode });
+  };
+
   const handleCompileAndInject = async (mod, target) => {
+    let fullCode = mod.code || '';
+    if (mod.codeLazy && window.wendoAPI?.getModSource) {
+      const res = await window.wendoAPI.getModSource(mod.id);
+      if (res?.ok && res.code) fullCode = res.code;
+    }
     const comp = await window.wendoAPI.compileMod({
       id: mod.id,
-      code: mod.code,
+      code: fullCode,
       compilerOptions: mod.parsed.meta.compilerOptions
     });
     if (!comp.ok) return { ok: false, message: `Compile failed: ${comp.stderr}` };
@@ -535,6 +601,11 @@ export default function App() {
         </div>
 
         <div className="titlebar-no-drag" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          {engineInfo.osLabel && (
+            <span className={`badge ${engineInfo.osKey === 'win11' ? 'badge-sky' : 'badge-amber'}`}>
+              {engineInfo.osKey === 'win11' ? '🪟' : '🖥️'} {engineInfo.osLabel}
+            </span>
+          )}
           <button className="btn" style={{ padding: '4px 10px', fontSize: 12 }} onClick={() => setLang(lang === 'ar' ? 'en' : 'ar')}>
             {t.langBtn}
           </button>
@@ -645,7 +716,7 @@ export default function App() {
                 </div>
               </div>
 
-              <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap', marginBottom: 18 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap', marginBottom: 12 }}>
                 <div style={{ display: 'flex', gap: 7, flexWrap: 'wrap' }}>
                   {CATEGORIES.map((cat) => (
                     <button
@@ -662,6 +733,22 @@ export default function App() {
                   <button className="btn btn-success" onClick={handleApplyGlassPreset}>{t.glassPreset}</button>
                   <button className="btn" onClick={handleDisableAll}>{t.disableAll}</button>
                 </div>
+              </div>
+
+              <div style={{ display: 'flex', gap: 7, flexWrap: 'wrap', alignItems: 'center', marginBottom: 18 }}>
+                <span style={{ fontSize: 12, color: 'var(--text-muted)', fontWeight: 600 }}>
+                  {lang === 'ar' ? 'إصدار الويندوز:' : 'Windows Version:'}
+                </span>
+                {osFilterOptions.map((opt) => (
+                  <button
+                    key={opt.key}
+                    className={`btn ${osFilter === opt.key ? 'btn-primary' : ''}`}
+                    style={{ padding: '4px 11px', fontSize: 12, borderRadius: 99 }}
+                    onClick={() => setOsFilter(opt.key)}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
               </div>
 
               <div className="mod-grid">
@@ -707,6 +794,13 @@ export default function App() {
                       <span className={`badge ${mod.enabled ? 'badge-emerald' : 'badge-slate'}`}>
                         {mod.enabled ? t.onTag : t.offTag}
                       </span>
+                      {renderOsBadge(mod.parsed.osSupport)}
+                      {renderOsMismatchBadge(mod.parsed.osSupport)}
+                      {mod.parsed.archSupported === false && (
+                        <span className="badge badge-amber" title={lang === 'ar' ? 'هذا المود مخصص لبرامج 32-bit فقط' : '32-bit (x86) only — not supported by x64 engine'}>
+                          {lang === 'ar' ? '⚠️ 32-bit فقط' : '⚠️ x86 Only'}
+                        </span>
+                      )}
                       <span className="badge badge-indigo">{mod.parsed.category}</span>
                       <span className="badge badge-slate">{mod.origin === 'windhawk' ? 'Omnilynx' : mod.origin}</span>
                     </div>
@@ -721,7 +815,7 @@ export default function App() {
                       <button className="btn" onClick={() => handleSwapMod(mod.id)} title="Swap Mod File">
                         <ArrowLeftRight size={14} />
                       </button>
-                      <button className="btn" onClick={() => setEditorState({ id: mod.id, code: mod.code })} title="Edit Source">
+                      <button className="btn" onClick={() => openEditorForMod(mod)} title="Edit Source">
                         <Code2 size={14} />
                       </button>
                       <button className="btn btn-danger" onClick={() => handleDeleteMod(mod.id, mod.origin)} title={lang === 'ar' ? 'حذف المود' : 'Delete Mod'}>
@@ -737,17 +831,38 @@ export default function App() {
 
           {page === 'tweaks' && (
             <div>
-              <div style={{ marginBottom: 18 }}>
+              <div style={{ marginBottom: 14 }}>
                 <h1 style={{ fontSize: 21, fontWeight: 800 }}>{t.tweaksTitle}</h1>
                 <p style={{ fontSize: 12.8, color: 'var(--text-secondary)', marginTop: 3 }}>{t.tweaksSub}</p>
               </div>
+              <div style={{ display: 'flex', gap: 7, flexWrap: 'wrap', alignItems: 'center', marginBottom: 18 }}>
+                <span style={{ fontSize: 12, color: 'var(--text-muted)', fontWeight: 600 }}>
+                  {lang === 'ar' ? 'إصدار الويندوز:' : 'Windows Version:'}
+                </span>
+                {osFilterOptions.map((opt) => (
+                  <button
+                    key={opt.key}
+                    className={`btn ${tweaksOsFilter === opt.key ? 'btn-primary' : ''}`}
+                    style={{ padding: '4px 11px', fontSize: 12, borderRadius: 99 }}
+                    onClick={() => setTweaksOsFilter(opt.key)}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
               <div className="mod-grid">
-                {t.tweaksList.map((item) => {
+                {t.tweaksList
+                  .filter((item) => tweaksOsFilter === 'all' || item.osSupport === tweaksOsFilter || item.osSupport === 'both')
+                  .map((item) => {
                   const isOn = Boolean(tweaks[item.key]);
                   return (
                     <article key={item.key} className={`glass-card ${isOn ? 'is-on' : ''}`} style={{ padding: 18, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 14 }}>
                       <div>
-                        <div style={{ fontSize: 14.5, fontWeight: 700 }}>{item.title}</div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                          <div style={{ fontSize: 14.5, fontWeight: 700 }}>{item.title}</div>
+                          {renderOsBadge(item.osSupport)}
+                          {renderOsMismatchBadge(item.osSupport)}
+                        </div>
                         <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', marginTop: 4 }}>{item.desc}</div>
                       </div>
                       <button
@@ -787,7 +902,7 @@ export default function App() {
               </div>
 
               {/* Install from Share Link Bar */}
-              <div className="glass-card" style={{ padding: 14, marginBottom: 18, display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+              <div className="glass-card" style={{ padding: 14, marginBottom: 14, display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
                 <Link2 size={16} color="#a5b4fc" />
                 <input
                   className="input"
@@ -799,6 +914,22 @@ export default function App() {
                 <button className="btn btn-primary" onClick={handleInstallFromLink}>
                   {lang === 'ar' ? '⬇️ تثبيت من الرابط' : '⬇️ Install from Link'}
                 </button>
+              </div>
+
+              <div style={{ display: 'flex', gap: 7, flexWrap: 'wrap', alignItems: 'center', marginBottom: 18 }}>
+                <span style={{ fontSize: 12, color: 'var(--text-muted)', fontWeight: 600 }}>
+                  {lang === 'ar' ? 'إصدار الويندوز:' : 'Windows Version:'}
+                </span>
+                {osFilterOptions.map((opt) => (
+                  <button
+                    key={opt.key}
+                    className={`btn ${storeOsFilter === opt.key ? 'btn-primary' : ''}`}
+                    style={{ padding: '4px 11px', fontSize: 12, borderRadius: 99 }}
+                    onClick={() => setStoreOsFilter(opt.key)}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
               </div>
 
               {storeError && <div style={{ padding: 12, borderRadius: 10, background: 'rgba(239,68,68,0.14)', color: '#fca5a5', marginBottom: 14 }}>{storeError}</div>}
@@ -820,7 +951,10 @@ export default function App() {
                                 {meta ? `v${meta.version} · ${meta.author}` : `${item.fileName} · ${(item.size / 1024).toFixed(1)} KB`}
                               </div>
                             </div>
-                            {meta?.category && <span className="badge badge-indigo">{meta.category}</span>}
+                            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                              {renderOsBadge(meta?.osSupport || item.osSupport || 'both')}
+                              {meta?.category && <span className="badge badge-indigo">{meta.category}</span>}
+                            </div>
                           </div>
 
                           <CachedPreviewImage
@@ -858,7 +992,7 @@ export default function App() {
                   </div>
                   {filteredStore.length > storeLimit && (
                     <div style={{ display: 'flex', justifyContent: 'center', marginTop: 20 }}>
-                      <button className="btn btn-primary" onClick={() => setStoreLimit((n) => n + 60)}>
+                      <button className="btn btn-primary" onClick={() => setStoreLimit((n) => n + 24)}>
                         {lang === 'ar'
                           ? `عرض المزيد (${filteredStore.length - storeLimit} مود إضافي)`
                           : `Load More (${filteredStore.length - storeLimit} remaining)`}
@@ -907,6 +1041,40 @@ export default function App() {
                   )}
                 </div>
               </div>
+              <div className="glass-card" style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 12 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 14, fontWeight: 700 }}>
+                    <Activity size={16} color="#38bdf8" /> {lang === 'ar' ? 'التشخيص ومراقبة الأداء' : 'System Diagnostics & Telemetry'}
+                  </div>
+                  <button className="btn" onClick={loadDiagnostics} disabled={diagLoading}>
+                    <RefreshCw size={13} /> {diagLoading ? '...' : t.refresh}
+                  </button>
+                </div>
+                {diagReport && (
+                  <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', lineHeight: 1.7, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+                      <span className="badge badge-indigo">App RAM: {diagReport.totalAppRamMB} MB</span>
+                      <span className="badge badge-emerald">App CPU: {diagReport.totalAppCpuPct}%</span>
+                      <span className="badge badge-slate">
+                        System RAM: {diagReport.system.availRamMB} / {diagReport.system.totalRamMB} MB free ({diagReport.system.memLoadPct}%)
+                      </span>
+                      <span className="badge badge-slate">
+                        Watcher: {diagReport.watcherActive ? `Active (${diagReport.watcherPollMs}ms)` : 'Idle (0 active mods)'}
+                      </span>
+                    </div>
+                    <div>
+                      <strong>Processes ({diagReport.appMetrics.length}):</strong>{' '}
+                      {diagReport.appMetrics.map((p) => `${p.type}#${p.pid}: ${p.workingSetMB}MB`).join(' · ')}
+                    </div>
+                    <div>
+                      <strong>Loaded Mod DLLs ({diagReport.loadedDlls.length}):</strong>{' '}
+                      {diagReport.loadedDlls.length > 0
+                        ? diagReport.loadedDlls.map((d) => `${d.dll} → ${d.process}(${d.pid})`).join(', ')
+                        : 'None'}
+                    </div>
+                  </div>
+                )}
+              </div>
             </div>
           )}
         </main>
@@ -929,7 +1097,7 @@ export default function App() {
             await loadInstalled();
             return res;
           }}
-          onEditCode={(m) => { setSelectedMod(null); setEditorState({ id: m.id, code: m.code }); }}
+          onEditCode={(m) => { setSelectedMod(null); openEditorForMod(m); }}
           onDelete={(id, origin) => handleDeleteMod(id, origin)}
           onSwap={handleSwapMod}
           onDuplicate={handleDuplicateMod}

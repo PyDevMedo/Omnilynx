@@ -442,9 +442,16 @@ inline void AppendErrorLog(const std::string& context, DWORD win32Err, const std
     FlushFileBuffers(hFile.get());
 }
 
-// Flushed runtime diagnostic trace log (%LOCALAPPDATA%\Omnilynx\runtime_trace.log)
+// Flushed runtime diagnostic trace log (%LOCALAPPDATA%\Omnilynx\runtime_trace.log, auto-rotated at 2 MB)
 inline void TraceRuntimeLog(const char* component, const std::string& message) {
     std::wstring logPath = GetLocalAppDataOmnilynxDir() + L"\\runtime_trace.log";
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (GetFileAttributesExW(logPath.c_str(), GetFileExInfoStandard, &fad)) {
+        if (fad.nFileSizeHigh > 0 || fad.nFileSizeLow > 2 * 1024 * 1024) {
+            std::wstring prevPath = logPath + L".1";
+            MoveFileExW(logPath.c_str(), prevPath.c_str(), MOVEFILE_REPLACE_EXISTING);
+        }
+    }
     ScopedHandle hFile(CreateFileW(
         logPath.c_str(),
         FILE_APPEND_DATA,
@@ -466,7 +473,6 @@ inline void TraceRuntimeLog(const char* component, const std::string& message) {
     std::string line = std::string(prefix) + message + "\r\n";
     DWORD written = 0;
     WriteFile(hFile.get(), line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
-    FlushFileBuffers(hFile.get());
 }
 
 // Grant ALL APPLICATION PACKAGES (S-1-15-2-1) Read & Execute ACL on DLL so UWP/Modern Explorer can load it
